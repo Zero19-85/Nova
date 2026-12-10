@@ -362,6 +362,16 @@ Nova manages the [VirtualDrivers/Virtual-Display-Driver](https://github.com/Virt
 
 ---
 
+## Download
+
+Installers are published on the [GitHub Releases page](https://github.com/Zero19-85/Nova/releases).
+Echo for Xbox is on the [Microsoft Store](https://apps.microsoft.com/detail/9NBGGQF3D377).
+
+Free code signing provided by [SignPath.io](https://signpath.io), using a certificate by [SignPath Foundation](https://signpath.org).
+See the [code signing policy](#code-signing-policy).
+
+---
+
 ## Quick Start
 
 ```bash
@@ -628,6 +638,16 @@ authors are listed in **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**.
 Software that Nova *supports* but does not include (VirtualHere, ViGEmBus,
 VB-Audio Virtual Cable, Steam Streaming Speakers) comes from its own publisher
 under its own licence. Nova does not distribute or license it.
+
+### Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), using a certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers and reviewers:** [Bobby "Zero" Spicer (@Zero19-85)](https://github.com/Zero19-85)
+- **Approvers:** [Bobby "Zero" Spicer (@Zero19-85)](https://github.com/Zero19-85)
+- **Privacy policy:** [PRIVACY.md](PRIVACY.md). Nova and Echo collect no data. The network traffic they generate (STUN address lookups with Google and Cloudflare, the signalling relay on your own PC, UPnP requests to your router, mDNS on your local network) is listed there.
+
+Only binaries built from this repository's source are signed, and every release is approved by hand before signing. Third-party binaries that ship with Nova, such as the Virtual Display Driver, keep their publishers' own signatures.
 
 ### Security and privacy
 
