@@ -1,35 +1,35 @@
-/// Nova file logger.
-///
-/// Strategy:
-///   Rust side  — `SetStdHandle(STD_OUTPUT/ERROR_HANDLE, ..)` redirects ALL
-///                subsequent `println!` / `eprintln!` in the entire process.
-///                Zero changes to existing call sites needed.
-///
-///                The handle is NOT the log file. It is the write end of an
-///                in-process pipe: `nova-log-drain` empties the pipe into a
-///                bounded memory backlog, and `nova-log-writer` is the only
-///                thread that ever touches the file. **No log line can block
-///                the thread that printed it on the disk.** That matters because
-///                `println!` runs on the hot path — `📊 RTP/s` inside the
-///                Master's send thread, `🎞 Encoder output` in the Worker's
-///                capture loop — and Windows throttles EVERY buffered writer on
-///                the machine while dirty cache pages exceed its threshold.
-///                Measured live 2026-10-14 during a 1.2 Gbps game download onto
-///                an SSD that had run out of fast cache: ~20 s with every cached
-///                write blocked, every ~40 s, and Nova's NIC output at 0.00 MB/s
-///                for each of them — the stream froze inside a log line.
-///
-///   C shim side — The CRT's FILE* descriptors are independent of the Win32
-///                 handle table, so `printf()` does NOT follow `SetStdHandle`.
-///                 `InitShimLogHandle` hands `shim.cpp` the same pipe, and it
-///                 `_dup2`s the CRT stdout/stderr onto it. (`InitShimLog` with a
-///                 path — the shim opening the file itself — is the fallback
-///                 when the pipe could not be built.)
-///
-/// Log location: `{exe_dir}\nova.log`  (same directory as the executable).
-/// In a Windows Service the SCM sets CWD = System32, so a relative path would
-/// silently write (or fail) there.  Anchoring to the exe directory keeps the
-/// log next to the binary regardless of how the process was started.
+// Nova file logger.
+//
+// Strategy:
+//   Rust side  — `SetStdHandle(STD_OUTPUT/ERROR_HANDLE, ..)` redirects ALL
+//                subsequent `println!` / `eprintln!` in the entire process.
+//                Zero changes to existing call sites needed.
+//
+//                The handle is NOT the log file. It is the write end of an
+//                in-process pipe: `nova-log-drain` empties the pipe into a
+//                bounded memory backlog, and `nova-log-writer` is the only
+//                thread that ever touches the file. **No log line can block
+//                the thread that printed it on the disk.** That matters because
+//                `println!` runs on the hot path — `📊 RTP/s` inside the
+//                Master's send thread, `🎞 Encoder output` in the Worker's
+//                capture loop — and Windows throttles EVERY buffered writer on
+//                the machine while dirty cache pages exceed its threshold.
+//                Measured live 2026-10-14 during a 1.2 Gbps game download onto
+//                an SSD that had run out of fast cache: ~20 s with every cached
+//                write blocked, every ~40 s, and Nova's NIC output at 0.00 MB/s
+//                for each of them — the stream froze inside a log line.
+//
+//   C shim side — The CRT's FILE* descriptors are independent of the Win32
+//                 handle table, so `printf()` does NOT follow `SetStdHandle`.
+//                 `InitShimLogHandle` hands `shim.cpp` the same pipe, and it
+//                 `_dup2`s the CRT stdout/stderr onto it. (`InitShimLog` with a
+//                 path — the shim opening the file itself — is the fallback
+//                 when the pipe could not be built.)
+//
+// Log location: `{exe_dir}\nova.log`  (same directory as the executable).
+// In a Windows Service the SCM sets CWD = System32, so a relative path would
+// silently write (or fail) there.  Anchoring to the exe directory keeps the
+// log next to the binary regardless of how the process was started.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
