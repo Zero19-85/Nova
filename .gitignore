@@ -1,7 +1,9 @@
 ﻿# Rust / Cargo
 /target/
 **/*.rs.bk
-Cargo.lock
+# Cargo.lock IS committed: release builds use --locked, so CI builds exactly
+# the dependency versions a release was tested with (SignPath verifiable builds)
+# and licenses/RUST_CRATES_*.md describe what actually ships.
 
 # Build artifacts
 *.pdb
@@ -12,6 +14,13 @@ Cargo.lock
 *.o
 *.obj
 *.a
+# Except the Virtual Display Driver's user-mode driver, which the installer
+# ships. It is upstream's signed file, unmodified, and must match the .cat
+# beside it, so it is versioned with the .inf and .cat rather than rebuilt.
+!VirtualDisplayDriver/SignedDrivers/*/VDD/MttVDD.dll
+
+# Where the CI workflow (.github/workflows/release.yml) stages its output
+/dist/
 
 # Test output files
 nova_test_output.h264
