@@ -101,6 +101,7 @@ struct NvEncOutputFrame
     std::vector<uint8_t> frame;
     NV_ENC_PIC_TYPE pictureType;
     uint64_t timeStamp;
+    uint32_t frameAvgQP = 0;  // Nova: NV_ENC_LOCK_BITSTREAM::frameAvgQP
 };
 
 /**
@@ -157,6 +158,16 @@ public:
     *  an encoder session.
     */
     virtual void EndEncode(std::vector<NvEncOutputFrame> &vPacket);
+
+    /**
+    *  Nova (encoder benchmark): register a D3D11 texture of the encode size and
+    *  input format as the reconstructed-frame target. The session must have been
+    *  created with NV_ENC_INITIALIZE_PARAMS::enableReconFrameOutput = 1. A
+    *  picture whose encodePicFlags carry NV_ENC_PIC_FLAG_OUTPUT_RECON_FRAME then
+    *  writes its reconstruction -- exactly what a decoder would display -- into
+    *  the texture. Never used on the streaming path.
+    */
+    void SetReconOutput(void *pD3DTexture, NV_ENC_BUFFER_FORMAT bufferFormat);
 
     /**
     *  @brief  This function is used to query hardware encoder capabilities.
@@ -471,6 +482,9 @@ protected:
     std::vector<NV_ENC_INPUT_PTR> m_vMappedInputBuffers;
     std::vector<NV_ENC_INPUT_PTR> m_vMappedRefBuffers;
     std::vector<void *> m_vpCompletionEvent;
+    // Nova (encoder benchmark): see SetReconOutput.
+    NV_ENC_REGISTERED_PTR m_reconRegistered = nullptr;
+    NV_ENC_INPUT_PTR m_reconMapped = nullptr;
 
     int32_t m_iToSend = 0;
     int32_t m_iGot = 0;

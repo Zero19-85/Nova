@@ -84,7 +84,22 @@ pub struct StreamConfig {
     /// this cannot be negotiated today. Enable it only when you know every
     /// client that reaches this host is level 6.0 capable.
     pub allow_level6_dpb:     bool,
+    /// NVENC preset, 1..=7 (P1 fastest .. P7 slowest). Always paired with the
+    /// ultra-low-latency tuning, so no preset adds B-frames or lookahead;
+    /// a higher one spends more encoder time per frame on motion search and
+    /// mode decisions for the same bits. Read with [`Self::nvenc_preset`].
+    pub nvenc_preset: u8,
+    /// Adaptive quantisation: "off", "spatial", "temporal" or "both". Read
+    /// with [`Self::nvenc_aq_mode`].
+    pub nvenc_aq: String,
+    /// Spatial AQ strength 1..=15; 0 lets the driver choose.
+    pub nvenc_aq_strength: u8,
 }
+
+/// AQ bit for [`StreamConfig::nvenc_aq_mode`]; matches the shim's kAqSpatial.
+pub const AQ_SPATIAL: i32 = 1;
+/// AQ bit for [`StreamConfig::nvenc_aq_mode`]; matches the shim's kAqTemporal.
+pub const AQ_TEMPORAL: i32 = 2;
 
 /// Default for [`StreamConfig::detach_grace_secs`] — 10 minutes.
 ///
@@ -108,6 +123,34 @@ impl StreamConfig {
         self.detach_grace_secs
             .or(self.idle_teardown_secs)
             .unwrap_or(DEFAULT_DETACH_GRACE_SECS)
+    }
+
+    /// The configured NVENC preset, clamped to 1..=7.
+    pub fn nvenc_preset(&self) -> i32 {
+        i32::from(self.nvenc_preset.clamp(1, 7))
+    }
+
+    /// `nvenc_aq` as shim bits. An unrecognised value is treated as "off" and
+    /// reported, rather than guessed at.
+    pub fn nvenc_aq_mode(&self) -> i32 {
+        match parse_aq(&self.nvenc_aq) {
+            Some(bits) => bits,
+            None => {
+                println!("⚠️  nova.toml: nvenc_aq = \"{}\" is not one of off/spatial/temporal/both — AQ off",
+                         self.nvenc_aq);
+                0
+            }
+        }
+    }
+}
+
+fn parse_aq(value: &str) -> Option<i32> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "none" => Some(0),
+        "spatial" => Some(AQ_SPATIAL),
+        "temporal" => Some(AQ_TEMPORAL),
+        "both" | "spatial+temporal" | "temporal+spatial" => Some(AQ_SPATIAL | AQ_TEMPORAL),
+        _ => None,
     }
 }
 
@@ -378,6 +421,9 @@ impl Default for StreamConfig {
             detach_grace_secs:    None,
             idle_teardown_secs:   None,
             allow_level6_dpb:     false,
+            nvenc_preset:         1,
+            nvenc_aq:             "off".to_string(),
+            nvenc_aq_strength:    0,
         }
     }
 }
@@ -435,6 +481,16 @@ allow_level6_dpb     = false   # allow a 16-frame DPB at 1440p and below, so
                                 # decoder level, so Nova cannot detect this
                                 # for you. Leave false unless you know every
                                 # client on this host qualifies.
+nvenc_preset         = 1       # NVENC preset 1..7 (P1 fastest). Higher presets
+                                # search harder for the same bits and cost
+                                # encoder time on every frame, which at 4K120
+                                # must stay inside 8.3 ms. Ultra-low-latency
+                                # tuning either way: no B-frames, no lookahead.
+nvenc_aq             = "off"   # adaptive quantisation: "off" | "spatial" |
+                                # "temporal" | "both". Spatial moves bits from
+                                # busy texture into flat areas (less banding in
+                                # skies and shadows, slightly softer foliage).
+nvenc_aq_strength    = 0       # spatial AQ strength 1..15; 0 = driver default
 
 [audio]
 endpoint_override = ""  # Windows audio endpoint friendly name or GUID;
@@ -702,6 +758,31 @@ mod tests {
         );
         assert_eq!(from_template.network.fec_percentage, built_in.network.fec_percentage);
         assert_eq!(from_template.stream.fps, built_in.stream.fps);
+        assert_eq!(from_template.stream.nvenc_preset(), built_in.stream.nvenc_preset());
+        assert_eq!(from_template.stream.nvenc_aq_mode(), built_in.stream.nvenc_aq_mode());
+        assert_eq!(from_template.stream.nvenc_aq_strength, built_in.stream.nvenc_aq_strength);
+    }
+
+    /// An existing nova.toml has none of the encoder tuning keys and must keep
+    /// the encoder it always had: P1, AQ off.
+    #[test]
+    fn encoder_tuning_defaults_to_the_old_encoder_and_parses_every_aq_name() {
+        let old: NovaConfig = toml::from_str("[stream]
+fps = 120
+").unwrap();
+        assert_eq!(old.stream.nvenc_preset(), 1);
+        assert_eq!(old.stream.nvenc_aq_mode(), 0);
+
+        let p: NovaConfig = toml::from_str("[stream]
+nvenc_preset = 9
+").unwrap();
+        assert_eq!(p.stream.nvenc_preset(), 7, "clamped to P7");
+
+        assert_eq!(parse_aq("Spatial"), Some(AQ_SPATIAL));
+        assert_eq!(parse_aq("temporal"), Some(AQ_TEMPORAL));
+        assert_eq!(parse_aq("both"), Some(AQ_SPATIAL | AQ_TEMPORAL));
+        assert_eq!(parse_aq(" off "), Some(0));
+        assert_eq!(parse_aq("max"), None);
     }
 
     #[test]

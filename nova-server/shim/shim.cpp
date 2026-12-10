@@ -420,6 +420,56 @@ static const uint32_t kShallowDpbForIntraRefresh = 8;
 // InitEncoder; read by the three codec config blocks and the [IR] log line.
 static bool g_intraRefreshActive = false;
 
+// ── Encoder quality tuning ([stream] nvenc_preset / nvenc_aq in nova.toml) ──
+//
+// P1 with AQ off is Sunshine's recipe and was Nova's only configuration until
+// 2026-12-10. Set by Rust before each InitEncoder; read once per session there.
+// Higher presets spend more NVENC time per frame searching for a better
+// encoding of the same bits, so every step must be measured against the
+// frame budget (8.3 ms at 120 fps) — see the encode_bench test in Rust.
+static std::atomic<int> g_nvencPreset{1};      // 1..7 = P1..P7
+static std::atomic<int> g_nvencAqMode{0};      // bit 0 spatial, bit 1 temporal
+static std::atomic<int> g_nvencAqStrength{0};  // spatial strength 1..15, 0 = driver auto
+static const int kAqSpatial  = 1;
+static const int kAqTemporal = 2;
+
+extern "C" __declspec(dllexport) void SetEncoderTuning(int preset, int aq_mode, int aq_strength) {
+    g_nvencPreset.store(preset < 1 ? 1 : preset > 7 ? 7 : preset);
+    g_nvencAqMode.store(aq_mode & (kAqSpatial | kAqTemporal));
+    g_nvencAqStrength.store(aq_strength < 0 ? 0 : aq_strength > 15 ? 15 : aq_strength);
+}
+
+static const GUID& PresetGuid(int preset) {
+    switch (preset) {
+        case 2:  return NV_ENC_PRESET_P2_GUID;
+        case 3:  return NV_ENC_PRESET_P3_GUID;
+        case 4:  return NV_ENC_PRESET_P4_GUID;
+        case 5:  return NV_ENC_PRESET_P5_GUID;
+        case 6:  return NV_ENC_PRESET_P6_GUID;
+        case 7:  return NV_ENC_PRESET_P7_GUID;
+        default: return NV_ENC_PRESET_P1_GUID;
+    }
+}
+
+// ── Encoder benchmark support (never enabled on the streaming path) ─────────
+//
+// With g_benchRecon set before InitEncoder, the session is created with
+// reconstructed-frame output and every frame's reconstruction — exactly the
+// picture a decoder displays — lands in g_reconTex. BenchReadPlanes copies it
+// and the encoder's own input (g_nvencInputTex) back to the CPU so the Rust
+// benchmark can score the encode without a decoder.
+static bool              g_benchRecon      = false;
+static bool              g_reconActive     = false;
+static ID3D11Texture2D*  g_reconTex        = nullptr;
+static ID3D11Texture2D*  g_benchStageSrc   = nullptr;
+static ID3D11Texture2D*  g_benchStageRecon = nullptr;
+static std::atomic<uint32_t> g_lastFrameAvgQp{0};
+
+extern "C" __declspec(dllexport) void SetBenchReconOutput(int on) { g_benchRecon = on != 0; }
+
+// Average QP NVENC reports for the last encoded frame.
+extern "C" __declspec(dllexport) uint32_t LastFrameAvgQp() { return g_lastFrameAvgQp.load(); }
+
 // 2026-10-12: the sweep is an Echo-only safety net. The 2026-09-21 artefact
 // was an Echo session, whose client could hold damage it never reported.
 // Moonlight cannot: moonlight-common-c requests an IDR for every frame it
@@ -1769,9 +1819,12 @@ extern "C" __declspec(dllexport) int InitEncoder(
         //     IDRs happen only on demand (new client / decoder request).
         //   - Single-frame VBV: every frame fits one transmission window —
         //     consistent frame pacing and no multi-frame quality "payback".
+        const int preset     = g_nvencPreset.load();
+        const int aqMode     = g_nvencAqMode.load();
+        const int aqStrength = g_nvencAqStrength.load();
         g_nvEncoder->CreateDefaultEncoderParams(
             &initializeParams, codecGuid,
-            NV_ENC_PRESET_P1_GUID,
+            PresetGuid(preset),
             NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
 
         // Framerate
@@ -1793,7 +1846,21 @@ extern "C" __declspec(dllexport) int InitEncoder(
         // Two-pass (quarter-res first pass): the preliminary pass catches
         // large motion vectors and enforces the strict single-frame VBV.
         encodeConfig.rcParams.multiPass             = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
-        encodeConfig.rcParams.enableAQ              = 0; // Sunshine default: off
+        // Adaptive quantisation ([stream] nvenc_aq). Spatial AQ moves bits from
+        // busy texture, where the eye forgives error, into flat areas, where
+        // banding shows; temporal AQ favours blocks that later frames keep
+        // referencing (static UI over motion). Both are off in Sunshine's
+        // recipe. Temporal AQ is a per-GPU, per-codec capability: asked for
+        // where it is not offered, it is dropped with a log line rather than
+        // failing the session.
+        bool temporalAq = (aqMode & kAqTemporal) != 0;
+        if (temporalAq && !g_nvEncoder->GetCapabilityValue(codecGuid, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ)) {
+            ShimLog("⚠️  NVENC: temporal AQ requested but not supported for %s on this GPU — off\n", codec);
+            temporalAq = false;
+        }
+        encodeConfig.rcParams.enableAQ         = (aqMode & kAqSpatial) ? 1 : 0;
+        encodeConfig.rcParams.aqStrength       = (aqMode & kAqSpatial) ? (uint32_t)aqStrength : 0;
+        encodeConfig.rcParams.enableTemporalAQ = temporalAq ? 1 : 0;
 
         // Codec-specific: inline SPS/PPS on every IDR so Moonlight can recover
         // VUI color description must match the BT.709 limited-range NV12
@@ -1992,11 +2059,45 @@ extern "C" __declspec(dllexport) int InitEncoder(
             }
         }
 
-        ShimLog("📊 NVENC RC config: CBR bitrate=%u vbvBufferSize=%u (%u frame VBV) gop=infinite preset=P1/ULL\n",
+        ShimLog("📊 NVENC RC config: CBR bitrate=%u vbvBufferSize=%u (%u frame VBV) gop=infinite "
+                "preset=P%d/ULL AQ=%s%s%s\n",
                encodeConfig.rcParams.averageBitRate,
-               encodeConfig.rcParams.vbvBufferSize, kVbvFrames);
+               encodeConfig.rcParams.vbvBufferSize, kVbvFrames, preset,
+               encodeConfig.rcParams.enableAQ ? "spatial" : "",
+               (encodeConfig.rcParams.enableAQ && temporalAq) ? "+" : "",
+               temporalAq ? "temporal" : (encodeConfig.rcParams.enableAQ ? "" : "off"));
+        if (encodeConfig.rcParams.enableAQ) {
+            ShimLog("📊 NVENC spatial AQ strength: %d (0 = driver auto)\n", aqStrength);
+        }
+
+        g_reconActive = false;
+        if (g_benchRecon) {
+            if (g_nvEncoder->GetCapabilityValue(codecGuid, NV_ENC_CAPS_OUTPUT_RECON_SURFACE)) {
+                initializeParams.enableReconFrameOutput = 1;
+            } else {
+                ShimLog("⚠️  bench: this GPU/codec offers no reconstructed-frame output\n");
+            }
+        }
 
         g_nvEncoder->CreateEncoder(&initializeParams);
+
+        if (initializeParams.enableReconFrameOutput) {
+            D3D11_TEXTURE2D_DESC rd = {};
+            rd.Width = (UINT)width; rd.Height = (UINT)height;
+            rd.MipLevels = 1; rd.ArraySize = 1;
+            rd.Format = is_hdr ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+            rd.SampleDesc.Count = 1;
+            rd.Usage = D3D11_USAGE_DEFAULT;
+            rd.BindFlags = D3D11_BIND_RENDER_TARGET;
+            if (SUCCEEDED(g_device->CreateTexture2D(&rd, nullptr, &g_reconTex))) {
+                try {
+                    g_nvEncoder->SetReconOutput(g_reconTex, bufFmt);
+                    g_reconActive = true;
+                } catch (const NVENCException& e) {
+                    ShimLog("⚠️  bench: registering the recon texture failed: %s\n", e.what());
+                }
+            }
+        }
 
         // Guarantee the FIRST frame out of a freshly-(re)created encoder is a
         // forced IDR with inline headers (FORCEIDR | OUTPUT_SPSPPS). H264/HEVC
@@ -2588,7 +2689,9 @@ extern "C" __declspec(dllexport) int EncodeFrame(
             g_ltrMarkCountdown  = g_ltrMarkInterval;
         }
     }
+    if (g_reconActive) picParams.encodePicFlags |= NV_ENC_PIC_FLAG_OUTPUT_RECON_FRAME;
     g_nvEncoder->EncodeFrame(vPacket, &picParams);
+    if (!vPacket.empty()) g_lastFrameAvgQp.store(vPacket[0].frameAvgQP);
     g_lastEncodedFrameIndex.store(frame_index);
     if (forceIdr) g_lastIdrFrameIndex.store(frame_index);
     // Tie the RFI recovery marker to the frame just encoded: if an invalidation
@@ -2830,6 +2933,47 @@ extern "C" __declspec(dllexport) int LastFrameWasRfiRecovery() {
 }
 
 // ==================== CLEANUP ====================
+// Encoder benchmark: copy the last encoded frame's INPUT (what NVENC was given)
+// and its RECONSTRUCTION (what a decoder shows) back to the CPU. P010 only —
+// the benchmark scores the HDR10 path. Each buffer holds the Y plane
+// (width*height samples) followed by the interleaved UV plane
+// (width*height/2 samples), 16-bit, the 10-bit value in the high bits as P010
+// stores it. Returns 0, or a negative step code. Stalls the GPU: bench only.
+static bool ReadP010(ID3D11Texture2D* src, ID3D11Texture2D** stage, uint16_t* out) {
+    D3D11_TEXTURE2D_DESC d = {};
+    src->GetDesc(&d);
+    if (!*stage) {
+        D3D11_TEXTURE2D_DESC s = d;
+        s.Usage = D3D11_USAGE_STAGING; s.BindFlags = 0;
+        s.CPUAccessFlags = D3D11_CPU_ACCESS_READ; s.MiscFlags = 0;
+        if (FAILED(g_device->CreateTexture2D(&s, nullptr, stage))) return false;
+    }
+    g_context->CopyResource(*stage, src);
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    if (FAILED(g_context->Map(*stage, 0, D3D11_MAP_READ, 0, &m))) return false;
+    // A mapped planar texture is one allocation: the UV plane starts
+    // RowPitch * Height bytes in, at the same pitch.
+    const uint8_t* base = (const uint8_t*)m.pData;
+    const size_t rowBytes = (size_t)d.Width * 2;
+    for (UINT y = 0; y < d.Height; ++y)
+        memcpy(out + (size_t)y * d.Width, base + (size_t)y * m.RowPitch, rowBytes);
+    uint16_t* uv = out + (size_t)d.Width * d.Height;
+    const uint8_t* uvBase = base + (size_t)m.RowPitch * d.Height;
+    for (UINT y = 0; y < d.Height / 2; ++y)
+        memcpy(uv + (size_t)y * d.Width, uvBase + (size_t)y * m.RowPitch, rowBytes);
+    g_context->Unmap(*stage, 0);
+    return true;
+}
+
+extern "C" __declspec(dllexport) int BenchReadPlanes(uint16_t* out_src, uint16_t* out_recon) {
+    if (!g_device || !g_context || !g_nvencInputTex) return -1;
+    if (!g_reconActive || !g_reconTex) return -2;
+    if (!g_isHdr) return -3;
+    if (!ReadP010(g_nvencInputTex, &g_benchStageSrc, out_src)) return -4;
+    if (!ReadP010(g_reconTex, &g_benchStageRecon, out_recon)) return -5;
+    return 0;
+}
+
 extern "C" __declspec(dllexport) int CleanupEncoder(void* /*encoder*/) {
     if (g_cursorSRV)         { g_cursorSRV->Release();         g_cursorSRV         = nullptr; }
     if (g_cursorTex)         { g_cursorTex->Release();         g_cursorTex         = nullptr; }
@@ -2883,6 +3027,11 @@ extern "C" __declspec(dllexport) int CleanupEncoder(void* /*encoder*/) {
         delete g_nvEncoder;
         g_nvEncoder = nullptr;
     }
+    // Bench-only resources; the recon texture was unregistered by DestroyEncoder.
+    g_reconActive = false;
+    if (g_reconTex)        { g_reconTex->Release();        g_reconTex        = nullptr; }
+    if (g_benchStageSrc)   { g_benchStageSrc->Release();   g_benchStageSrc   = nullptr; }
+    if (g_benchStageRecon) { g_benchStageRecon->Release(); g_benchStageRecon = nullptr; }
     if (g_context) { g_context->Release(); g_context = nullptr; }
     if (g_device)  { g_device->Release();  g_device  = nullptr; }
 

@@ -576,6 +576,21 @@ NVENCSTATUS NvEncoder::DoEncode(NV_ENC_INPUT_PTR inputBuffer, NV_ENC_OUTPUT_PTR 
     picParams.outputBitstream = outputBuffer;
     picParams.completionEvent = GetCompletionEvent(m_iToSend % m_nEncoderBuffer);
 
+    // Nova (encoder benchmark): map the registered recon target for a picture
+    // that asked for its reconstruction; unmapped once its bitstream is locked.
+    if (m_reconRegistered && (picParams.encodePicFlags & NV_ENC_PIC_FLAG_OUTPUT_RECON_FRAME) && !m_reconMapped)
+    {
+        NV_ENC_MAP_INPUT_RESOURCE mapRecon = { NV_ENC_MAP_INPUT_RESOURCE_VER };
+        mapRecon.registeredResource = m_reconRegistered;
+        NVENC_API_CALL(m_nvenc.nvEncMapInputResource(m_hEncoder, &mapRecon));
+        m_reconMapped = mapRecon.mappedResource;
+        picParams.outputReconBuffer = m_reconMapped;
+    }
+    else
+    {
+        picParams.encodePicFlags &= ~(uint32_t)NV_ENC_PIC_FLAG_OUTPUT_RECON_FRAME;
+    }
+
     if (m_enableStereoMVHEVC)
     {
         picParams.codecPicParams.hevcPicParams.viewId = m_viewId;
@@ -674,9 +689,16 @@ void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer, 
         vPacket[i].frame.insert(vPacket[i].frame.end(), &pData[0], &pData[lockBitstreamData.bitstreamSizeInBytes]);
         vPacket[i].pictureType = lockBitstreamData.pictureType;
         vPacket[i].timeStamp = lockBitstreamData.outputTimeStamp;
+        vPacket[i].frameAvgQP = lockBitstreamData.frameAvgQP;
         i++;
 
         NVENC_API_CALL(m_nvenc.nvEncUnlockBitstream(m_hEncoder, lockBitstreamData.outputBitstream));
+
+        if (m_reconMapped)
+        {
+            NVENC_API_CALL(m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_reconMapped));
+            m_reconMapped = nullptr;
+        }
 
         if (m_vMappedInputBuffers[m_iGot % m_nEncoderBuffer])
         {
@@ -708,6 +730,12 @@ bool NvEncoder::Reconfigure(const NV_ENC_RECONFIGURE_PARAMS *pReconfigureParams)
     m_nMaxEncodeHeight = m_initializeParams.maxEncodeHeight;
 
     return true;
+}
+
+void NvEncoder::SetReconOutput(void *pD3DTexture, NV_ENC_BUFFER_FORMAT bufferFormat)
+{
+    m_reconRegistered = RegisterResource(pD3DTexture, NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
+        GetEncodeWidth(), GetEncodeHeight(), 0, bufferFormat, NV_ENC_OUTPUT_RECON);
 }
 
 NV_ENC_REGISTERED_PTR NvEncoder::RegisterResource(void *pBuffer, NV_ENC_INPUT_RESOURCE_TYPE eResourceType,
@@ -785,6 +813,17 @@ void NvEncoder::FlushEncoder()
 void NvEncoder::UnregisterInputResources()
 {
     FlushEncoder();
+
+    if (m_reconMapped)
+    {
+        m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_reconMapped);
+        m_reconMapped = nullptr;
+    }
+    if (m_reconRegistered)
+    {
+        m_nvenc.nvEncUnregisterResource(m_hEncoder, m_reconRegistered);
+        m_reconRegistered = nullptr;
+    }
     
     if (m_bMotionEstimationOnly)
     {

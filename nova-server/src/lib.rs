@@ -11,6 +11,8 @@ pub mod debug; // pub so nova-server binary can call init_debug_logger() during 
 /// future CLI/diagnostic mode can drive the same surfaces in-process.
 pub mod echo;
 mod encoder;
+#[cfg(test)]
+mod encode_bench;
 mod gamepad_mouse;
 mod input;
 // Microphone passthrough: the client's Opus → VB-CABLE, rendered in the Master.
@@ -2706,6 +2708,20 @@ impl StaticRefine {
     }
 }
 
+/// Hand `[stream] nvenc_preset / nvenc_aq / nvenc_aq_strength` to the shim
+/// and say what was chosen. Called by both capture loops at startup.
+fn apply_encoder_tuning(stream: &config::StreamConfig) {
+    let (preset, aq) = (stream.nvenc_preset(), stream.nvenc_aq_mode());
+    encoder::set_encoder_tuning(preset, aq, i32::from(stream.nvenc_aq_strength));
+    let aq_name = match aq {
+        0 => "off",
+        config::AQ_SPATIAL => "spatial",
+        config::AQ_TEMPORAL => "temporal",
+        _ => "spatial+temporal",
+    };
+    println!("🎛️  Encoder tuning: preset P{preset}, AQ {aq_name}");
+}
+
 /// The encoder's per-frame byte budget right now: the live CBR target (QoS
 /// moves it) over the frame rate, falling back to the negotiated bitrate.
 fn frame_budget_bytes(config: &encoder::EncoderConfig) -> usize {
@@ -3162,6 +3178,7 @@ pub async fn run_worker() -> Result<()> {
     // Both loops, per CLAUDE.md: a setting wired only into the monolithic
     // path is dead in the deployed split, and this one decides DPB depth.
     encoder::set_deep_dpb_authorized(cfg.stream.allow_level6_dpb);
+    apply_encoder_tuning(&cfg.stream);
     if !cfg.audio.endpoint_override.is_empty() {
         audio::set_sink_override(&cfg.audio.endpoint_override);
         audio::recover_stuck_sink();
@@ -4484,6 +4501,8 @@ pub async fn run() -> Result<()> {
     );
     // Parity with run_worker: applied to the VDD by refresh_sdr_white_level.
     SDR_WHITE_NITS.store(u32::from(cfg.hdr.sdr_white_nits), std::sync::atomic::Ordering::Relaxed);
+    // Parity with run_worker.
+    apply_encoder_tuning(&cfg.stream);
     // Designate the streaming sink from nova.toml (no-op when empty). Must be
     // set before any sink resolution — recover_stuck_sink already ran above
     // with the built-in list only, so re-run it here: with an override, a

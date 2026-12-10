@@ -104,6 +104,35 @@ Anything below describing Nova as "ONE interactive elevated process" is pre-Phas
 4. **Consistency:** Ensure pairing logic (port 47989) and discovery (mDNS) stay compliant with the GameStream protocol.
 5. **Build output:** `cargo build --release` produces two files that must be deployed together: `nova-server.exe` and `nova_shim.dll` (both in `target/release/`). The DLL is built by `build.rs` via `cl.exe` + `link.exe /DLL` and copied automatically.
 
+## 2026-12-10: **NVENC preset and AQ benchmark** (branch `tune/nvenc-quality`)
+
+`[stream] nvenc_preset` (1-7), `nvenc_aq` (off/spatial/temporal/both) and
+`nvenc_aq_strength` now exist; **the defaults (P1, AQ off) are the encoder Nova
+always had.** Both capture loops apply them (`🎛️ Encoder tuning:`), and the RC
+log line names the real preset and AQ. Measured by `src/encode_bench.rs` (an
+ignored test; it scores NVENC's reconstructed frames, so no decoder is needed)
+at the Xbox settings, 4K120 HEVC Main10 HDR10, 83,488 Kbps, on an idle RTX 5070:
+
+| | encode ms (mean / max), busy content | budget 8.33 | quality vs P1 |
+|---|---|---|---|
+| P1, AQ off | 6.3 / 6.8 | ok | baseline |
+| P2 | 8.4 / 10.0 | 48% of frames over | same |
+| P3, P4 | 8.7 / 10.7 | every frame over | 0.3-1.5 dB WORSE |
+| P1 + spatial AQ | 5.9-7.5 / 8.2 | ok, no margin | sky +7-8 dB, HDR +2, shadow +0.7-3; 1-px text -2.2 dB under rate pressure |
+| temporal AQ | as AQ off | | no measurable effect |
+
+- **Higher presets are out**: under ultra-low-latency tuning they buy nothing
+  and break the 120 fps budget. Stay on P1.
+- **Spatial AQ is a real trade, so it is opt-in.** It also stops still screens
+  from converging: duplicates sit at ~5 KB instead of <1 KB, so every still
+  episode hits `StaticRefine`'s 30-frame cap and the keep-alive costs ~200
+  Kbps instead of ~20. No visible shimmer (0.01-0.03% of samples move by one
+  code value per duplicate).
+- **The intra-refresh sweep does not block still-screen convergence**: its first
+  wave starts ~300 frames after a keyframe (then one ~92 KB frame per cycle).
+  The production `🔍 Still screen: refinement capped` lines are real desktop
+  content still refining at frame 30 (16-23 KB), not the sweep.
+
 ## 2026-11-15: **NVIDIA driver installed mid-run + the Master that would not die** (fixed + deployed)
 
 - **Driver swap under a running Worker.** Installing NVIDIA 32.0.16.2124 while

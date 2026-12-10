@@ -102,6 +102,13 @@ extern "C" {
     fn SetDeepDpbAuthorized(authorized: i32);
     fn SetIntraRefreshAllowed(allowed: i32);
     fn SetLtrAllowed(allowed: i32);
+    fn SetEncoderTuning(preset: i32, aq_mode: i32, aq_strength: i32);
+    #[cfg(test)]
+    fn SetBenchReconOutput(on: i32);
+    #[cfg(test)]
+    fn BenchReadPlanes(out_src: *mut u16, out_recon: *mut u16) -> i32;
+    #[cfg(test)]
+    fn LastFrameAvgQp() -> u32;
 
     /// Set the SDR white level (scRGB units, i.e. nits / 80) the SDR↔HDR
     /// conversion shaders use. See `set_sdr_white_level`.
@@ -360,6 +367,32 @@ pub fn set_intra_refresh_allowed(allowed: bool) {
 /// [`set_intra_refresh_allowed`].
 pub fn set_ltr_allowed(allowed: bool) {
     unsafe { SetLtrAllowed(allowed as i32) }
+}
+
+/// NVENC preset (1..=7) and adaptive quantisation (`config::AQ_*` bits) for
+/// every encoder created from now on. Read by the shim once per InitEncoder,
+/// so a running session keeps what it was created with.
+pub fn set_encoder_tuning(preset: i32, aq_mode: i32, aq_strength: i32) {
+    unsafe { SetEncoderTuning(preset, aq_mode, aq_strength) };
+}
+
+/// Benchmark only: create the next encoder with reconstructed-frame output.
+#[cfg(test)]
+pub fn set_bench_recon_output(on: bool) {
+    unsafe { SetBenchReconOutput(on as i32) };
+}
+
+/// Benchmark only: the last frame's encoder input and reconstruction, P010
+/// (Y plane then interleaved UV, 16-bit). Each slice holds width*height*3/2.
+#[cfg(test)]
+pub fn bench_read_planes(src: &mut [u16], recon: &mut [u16]) -> i32 {
+    unsafe { BenchReadPlanes(src.as_mut_ptr(), recon.as_mut_ptr()) }
+}
+
+/// Average QP NVENC reported for the last encoded frame.
+#[cfg(test)]
+pub fn last_frame_avg_qp() -> u32 {
+    unsafe { LastFrameAvgQp() }
 }
 
 pub fn set_hdr_metadata(max_luminance_nits: u16, max_cll_nits: u16, max_fall_nits: u16) {
