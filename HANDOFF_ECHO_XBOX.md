@@ -2136,7 +2136,7 @@ PRESS A TO WAKE. Press A: amber WAKING..., countdown on the status line, PC
 wakes, card turns ONLINE with `IS AWAKE` toast. Diagnostics log shows
 `wake        6 magic packets for 30:56:0F:44:51:E5 ...`.
 
-## 24. Present loop, pacing toggle, licences (2026-12-10, branch `release/0.1.6.0`) — built, console test OWED
+## 24. 0.1.6.0: present loop, pacing toggle, licences (2026-12-10, branch `release/0.1.6.0`) — built, console test OWED
 
 - **Compositor wait moved to the top of `PresentLoop`**, before the newest
   frame is pulled and outside `m_lock`. A local `slotHeld` pairs one waitable
@@ -2159,10 +2159,17 @@ wakes, card turns ONLINE with `IS AWAKE` toast. Diagnostics log shows
   10-bit PQ dark gradients rounded). Constant-buffer layout verified identical.
 - **Settings → ABOUT → About and licenses**: version from the package plus the
   texts in `Assets\Licenses` (FFmpeg 7.1 notice + LGPL-2.1, libopus 1.5.2
-  notice + BSD-3 and patent notice), read from the package at runtime. B
-  returns to Settings.
+  notice + BSD-3 and patent notice, and `Rust-crates.txt`: the 179 third-party
+  crates linked into echo_xbox.dll with their own licence texts), read from the
+  package at runtime and shown as a stack of short TextBlocks (the Rust file is
+  ~210 KB). B returns to Settings. **`Rust-crates.txt` is generated:** re-run
+  `python xbox/gen-rust-notices.py` whenever Cargo.lock changes. It walks
+  echo-xbox's non-build, non-dev dependency graph for x86_64-pc-windows-msvc
+  and uses dual-licensed "MIT OR Apache-2.0" crates under MIT.
+- **Version 0.1.6.0** (0.1.4.0 and 0.1.5.0 were already used).
 
 **Test.** Diagnostics shows the `present woken by the decoder` line and
 `sync 0 (immediate)`; the §20 `wait` stage keeps its meaning. Toggle Smooth
 mid-stream: `sync 1 (smooth)`, even motion on a pan. Open About and licenses,
-scroll both texts with the pad, B back to Settings.
+scroll all three texts with the pad (Rust libraries is the long one), B back
+to Settings.

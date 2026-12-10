@@ -39,6 +39,7 @@ namespace winrt::EchoXbox::implementation
         void OnLicensesCloseClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnLicenseFfmpegClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnLicenseOpusClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
+        void OnLicenseRustClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnMicLevelChanged(IInspectable const&,
                                Windows::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
         void OnBitrateChanged(IInspectable const&,
@@ -145,6 +146,7 @@ namespace winrt::EchoXbox::implementation
         // The About / Licenses screen, reached from Settings. UI thread.
         void ShowLicenses();
         void HideLicenses();
+        // `licence` may be null for a file that is notice and licence in one.
         void ShowLicenseText(wchar_t const* notice, wchar_t const* licence);
         void ApplyMicLevel(uint32_t level);   // UI thread; both mic sliders end here
         /// Ask the console to switch transfer function, best-effort, and report

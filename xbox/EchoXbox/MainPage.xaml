@@ -734,7 +734,7 @@
                                 <TextBlock Text="ABOUT" Style="{StaticResource IonLabel}" />
                                 <TextBlock Style="{StaticResource IonTelemetry}"
                                            TextWrapping="Wrap"
-                                           Text="Version, and the licences of the open-source software Echo includes: FFmpeg (LGPL 2.1 or later) and Opus (BSD)." />
+                                           Text="Version, and the licences of the open-source software Echo includes: FFmpeg (LGPL 2.1 or later), Opus (BSD), and the Rust libraries in its networking bridge." />
                                 <Button x:Name="OpenLicensesButton"
                                         Content="About and licenses"
                                         Style="{StaticResource IonButton}"
@@ -911,10 +911,19 @@
                                     Width="320"
                                     Style="{StaticResource IonButton}"
                                     Click="OnLicenseOpusClick" />
+                            <Button x:Name="LicenseRustButton"
+                                    Content="Rust libraries"
+                                    Width="320"
+                                    Style="{StaticResource IonButton}"
+                                    Click="OnLicenseRustClick" />
                         </StackPanel>
 
                         <!-- Focusable and engageable like DiagnosticsScroller,
-                             so the pad can scroll a 27 KB licence text. -->
+                             so the pad can scroll the texts. A StackPanel of
+                             short TextBlocks rather than one: the Rust notices
+                             are ~200 KB, thousands of lines, and one TextBlock
+                             that tall is not something to ask XAML to lay out
+                             and render in one piece. See ShowLicenseText. -->
                         <Border Grid.Column="2" Style="{StaticResource IonCard}">
                             <ScrollViewer x:Name="LicensesScroller"
                                           VerticalScrollBarVisibility="Auto"
@@ -922,11 +931,8 @@
                                           IsTabStop="True"
                                           IsFocusEngagementEnabled="True"
                                           UseSystemFocusVisuals="True">
-                                <TextBlock x:Name="LicensesText"
-                                           Text=""
-                                           Style="{StaticResource IonTelemetry}"
-                                           TextWrapping="Wrap"
-                                           Margin="0,0,26,0" />
+                                <StackPanel x:Name="LicensesPanel"
+                                            Margin="0,0,26,0" />
                             </ScrollViewer>
                         </Border>
                     </Grid>
