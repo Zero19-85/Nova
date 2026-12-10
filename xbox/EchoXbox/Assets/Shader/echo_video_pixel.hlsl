@@ -10,9 +10,24 @@
 // told so (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020), so re-encoding here
 // would apply PQ twice. The shader's only job is the colour MATRIX and the
 // range offset -- exactly the split `moonlight-xbox` uses.
-Texture2D<min16float>  luminancePlane   : register(t0);
-Texture2D<min16float2> chrominancePlane : register(t1);
-SamplerState           theSampler       : register(s0);
+//
+// FULL 32-bit float, deliberately (2026-12-10). This was `min16float`
+// throughout, inherited from moonlight-xbox's d3d11_yuv420_pixel.hlsl. On a
+// GPU without native half precision that hint is ignored, but the Series
+// consoles' RDNA 2 GPU honours it, so the multiply ran in fp16: 11 significant
+// bits, i.e. a rounding step of ~1/2048 near 1.0 against a 10-bit code step of
+// 1/1023, before the matrix (coefficients up to ~1.88, times the limited-range
+// scale) amplifies it. In PQ that rounding lands hardest where the eye is most
+// sensitive -- smooth dark gradients -- as extra banding. One 3x3 multiply per
+// pixel is nothing at any resolution the console can decode, so there is no
+// reason to buy precision back with half floats here.
+//
+// The constant buffer's LAYOUT is unchanged: min-precision types in a cbuffer
+// are stored as 32-bit floats anyway, so `CscConstants` in VideoRenderer.cpp
+// still matches field for field.
+Texture2D<float>  luminancePlane   : register(t0);
+Texture2D<float2> chrominancePlane : register(t1);
+SamplerState      theSampler       : register(s0);
 
 struct ShaderInput {
     float4 pos : SV_POSITION;
@@ -20,19 +35,19 @@ struct ShaderInput {
 };
 
 cbuffer CSC_CONST_BUF : register(b0) {
-    min16float3x3 cscMatrix;
-    min16float3   offsets;
-    min16float2   chromaOffset;
-    min16float2   chromaTexMax;
+    float3x3 cscMatrix;
+    float3   offsets;
+    float2   chromaOffset;
+    float2   chromaTexMax;
 };
 
-min16float4 main(ShaderInput input) : SV_TARGET {
+float4 main(ShaderInput input) : SV_TARGET {
     // The chroma clamp is not cosmetic. A decoder surface is allocated at the
     // ALIGNED size (1088 rows for 1080), so the rows past the coded picture
     // hold undefined memory; without the clamp the sampler's filtering reaches
     // into them along the bottom and right edges and smears whatever is there
     // across the last line of the image.
-    min16float3 yuv = min16float3(
+    float3 yuv = float3(
         luminancePlane.Sample(theSampler, input.tex),
         chrominancePlane.Sample(theSampler, min(input.tex + chromaOffset, chromaTexMax)));
 
@@ -42,5 +57,5 @@ min16float4 main(ShaderInput input) : SV_TARGET {
 
     // Premultiplied on the CPU: the matrix already carries the range scaling,
     // so this is one multiply rather than a multiply and a divide per pixel.
-    return min16float4(mul(yuv, cscMatrix), 1.0);
+    return float4(mul(yuv, cscMatrix), 1.0);
 }

@@ -2580,8 +2580,8 @@ fn log_static_desktop(
     }
 }
 
-/// Should this static-desktop slot re-send the cached frame, or has the picture
-/// already converged and further duplicates become pure padding?
+/// Paces re-sent frames on a still screen: every slot while the encoder is
+/// still sharpening the picture, a 200 ms keep-alive once it has finished.
 ///
 /// **Why this exists** (measured live 2026-08-31, 4K120 HEVC): a *motionless*
 /// desktop was costing **54 Mbps on the wire** — 6,759 KB/s sustained. NVENC
@@ -2599,37 +2599,113 @@ fn log_static_desktop(
 /// control spend idle bitrate refining a still picture to full sharpness.
 ///
 /// So this throttles **cadence, never quality, and never before the picture is
-/// sharp**. The first `STATIC_CONVERGE_FRAMES` duplicates of every static
-/// episode run at the full frame rate, which is what performs the refinement;
-/// only once the image has converged — and every duplicate after that is
-/// re-encoding an already-perfect frame — does it fall back to a keep-alive
-/// cadence. The client still receives a continuous bitstream, just not 120
-/// identical frames a second.
-fn static_duplicate_is_due(streak: u32, last_sent: &mut Option<Instant>) -> bool {
-    /// Measured on the live install: the median gap between real captured frames
-    /// is 56 slots and the p90 is 2,934, so a 120-frame window never engaged on
-    /// half the episodes at all. 20 slots is ~0.17 s at 120 fps — still far more
-    /// refinement than CBR needs on a frame it has already encoded (roughly 1 MB
-    /// of bits spent on one still image at 47 Mbps), while actually engaging on
-    /// the short episodes that make up most of a working desktop.
-    const STATIC_CONVERGE_FRAMES: u32 = 20;
+/// sharp**. The client still receives a continuous bitstream, just not 120
+/// identical frames a second once there is nothing left to refine.
+///
+/// **Convergence is measured, not counted** (2026-12-10). This used to be "the
+/// first 20 duplicates of an episode run at full rate", counted from the last
+/// REAL captured frame. Nothing restarted that count when a keyframe went out,
+/// and Echo's still-screen keyframe (`StillKeyframe`) is by construction sent
+/// at least a second into a still period, i.e. always after the count had run
+/// out. That keyframe is VBV-capped (every one in the log was ~255.6 KB, the
+/// buffer ceiling) and so softer than the picture it replaced, and it was then
+/// re-sharpened at the 5 fps keep-alive cadence: the log showed ~5 s of
+/// refinement (3.4 -> 3.9 -> 2.1 -> 2.1 -> 1.4 Mbps, then 20 Kbps), seen on the
+/// TV as a still wallpaper visibly "unblurring" by itself. A client-requested
+/// keyframe on a still screen did the same. Now:
+///
+/// - **Any keyframe restarts full-rate refinement**, exactly like a real frame.
+/// - **The episode ends when the encoder stops spending bits**: three
+///   duplicates in a row each under 1/32 of the per-frame budget. A converged
+///   duplicate is a few hundred bytes (the intra-refresh band, if any); a
+///   refining one is tens of KB, and the decay to the floor is a cliff, not a
+///   slope. A small change (a cursor blink) converges in three frames instead
+///   of paying for twenty.
+/// - **A hard cap of `MAX_FULL_RATE` duplicates**, whatever the sizes say, so
+///   content the encoder never settles on cannot hold a still screen at full
+///   frame rate. The post-keyframe refinement measured above is ~25 frames, so
+///   30 covers it; a capped episode is logged (at most once a minute) so the
+///   cap can be raised on evidence.
+struct StaticRefine {
+    /// Duplicates sent at full rate since the last real frame or keyframe.
+    full_rate_sent: u32,
+    /// Consecutive duplicates that came out converged-sized.
+    small_run: u32,
+    converged: bool,
+    last_sent: Option<Instant>,
+    last_cap_log: Option<Instant>,
+}
+
+impl StaticRefine {
+    const MAX_FULL_RATE: u32 = 30;
+    const CONVERGED_RUN: u32 = 3;
+    /// A duplicate under budget / 32 carries no more refinement. At 4K120 and
+    /// 83 Mbps that is ~2.7 KB against ~500 B converged and ~85 KB refining.
+    const CONVERGED_FRACTION: usize = 32;
     /// 5 duplicates a second once converged. Far inside any client's stream
     /// watchdog (Moonlight announces 7 s), and ~24x less traffic at 120 fps.
-    const STATIC_KEEPALIVE: Duration = Duration::from_millis(200);
+    const KEEPALIVE: Duration = Duration::from_millis(200);
+    const CAP_LOG_EVERY: Duration = Duration::from_secs(60);
 
-    // Still refining: every slot counts.
-    if streak <= STATIC_CONVERGE_FRAMES {
-        *last_sent = Some(Instant::now());
-        return true;
+    fn new() -> Self {
+        Self { full_rate_sent: 0, small_run: 0, converged: false, last_sent: None, last_cap_log: None }
     }
-    let due = match last_sent {
-        Some(t) => t.elapsed() >= STATIC_KEEPALIVE,
-        None => true,
-    };
-    if due {
-        *last_sent = Some(Instant::now());
+
+    /// A real captured frame or any keyframe: the encoder has a new picture to
+    /// sharpen, so the next still slots run at full rate again.
+    fn restart(&mut self) {
+        self.full_rate_sent = 0;
+        self.small_run = 0;
+        self.converged = false;
     }
-    due
+
+    /// Should this still slot re-send the cached frame?
+    fn is_due(&mut self, now: Instant) -> bool {
+        let due = !self.converged
+            || self.last_sent.map_or(true, |t| now.saturating_duration_since(t) >= Self::KEEPALIVE);
+        if due {
+            self.last_sent = Some(now);
+        }
+        due
+    }
+
+    /// A duplicate (not a keyframe) came out of the encoder at `bytes`.
+    /// Returns a log line when the episode hit the cap rather than converging.
+    fn duplicate_encoded(&mut self, bytes: usize, frame_budget: usize, now: Instant) -> Option<String> {
+        if self.converged {
+            return None;
+        }
+        self.full_rate_sent += 1;
+        if bytes.saturating_mul(Self::CONVERGED_FRACTION) <= frame_budget {
+            self.small_run += 1;
+        } else {
+            self.small_run = 0;
+        }
+        if self.small_run >= Self::CONVERGED_RUN {
+            self.converged = true;
+            return None;
+        }
+        if self.full_rate_sent >= Self::MAX_FULL_RATE {
+            self.converged = true;
+            if self.last_cap_log.map_or(true, |t| now.saturating_duration_since(t) >= Self::CAP_LOG_EVERY) {
+                self.last_cap_log = Some(now);
+                return Some(format!(
+                    "🔍 Still screen: refinement capped at {} full-rate frames (last {} bytes, \
+                     converged means under {} bytes) — keep-alive cadence from here",
+                    Self::MAX_FULL_RATE, bytes, frame_budget / Self::CONVERGED_FRACTION,
+                ));
+            }
+        }
+        None
+    }
+}
+
+/// The encoder's per-frame byte budget right now: the live CBR target (QoS
+/// moves it) over the frame rate, falling back to the negotiated bitrate.
+fn frame_budget_bytes(config: &encoder::EncoderConfig) -> usize {
+    let live = encoder::get_stream_bitrate_kbps();
+    let kbps = if live > 0 { live } else { config.bitrate_kbps };
+    (kbps.max(1) as usize * 1000 / 8) / config.fps.max(1) as usize
 }
 
 /// Set per session by `apply_configure_start`: an Echo session with `[echo]
@@ -3602,8 +3678,8 @@ pub async fn run_worker() -> Result<()> {
     let mut jiggle_toggle = false;
     // Throttle for the static-desktop diagnostic (see log_static_desktop).
     let mut last_static_log: Option<Instant> = None;
-    // When the last static-scene duplicate went out — see static_duplicate_is_due.
-    let mut last_static_dup: Option<Instant> = None;
+    // Still-screen duplicate pacing — see StaticRefine.
+    let mut static_refine = StaticRefine::new();
     // Echo's still-screen keyframe — see StillKeyframe.
     let mut still_keyframe = StillKeyframe::new(Instant::now());
     // Dynamic-bitrate controller (see QosController): remembers the rate that
@@ -4005,9 +4081,12 @@ pub async fn run_worker() -> Result<()> {
         // HIGH CPU priority while a client is connected (priority.rs).
         priority::set_streaming(client_connected);
         let mut texture_to_encode: Option<ID3D11Texture2D> = None;
+        // The cached frame re-sent on a still slot, not a new capture.
+        let mut encoding_duplicate = false;
         match capturer.try_get_frame() {
             Some(texture) => {
                 timeout_streak = 0;
+                static_refine.restart();
                 // Only when someone is watching. The duplicate-frame path below
                 // has always been gated this way; the REAL-frame path was not,
                 // so any desktop movement with no client connected was captured,
@@ -4051,11 +4130,12 @@ pub async fn run_worker() -> Result<()> {
                 // refining the static picture to full sharpness. Gated on an
                 // active session — idle with no client keeps NVENC at 0%.
                 // Cadence throttle only, and only once the picture is already
-                // sharp — see static_duplicate_is_due.
+                // sharp — see StaticRefine.
                 if client_connected
-                    && static_duplicate_is_due(timeout_streak, &mut last_static_dup)
+                    && static_refine.is_due(Instant::now())
                 {
                     texture_to_encode = capturer.cached_texture().cloned();
+                    encoding_duplicate = texture_to_encode.is_some();
                 }
                 // Echo's still-screen keyframe, on this slot rather than the
                 // next keep-alive duplicate: the throttle above may have just
@@ -4069,6 +4149,7 @@ pub async fn run_worker() -> Result<()> {
                     enc.request_idr();
                     if texture_to_encode.is_none() {
                         texture_to_encode = capturer.cached_texture().cloned();
+                        encoding_duplicate = texture_to_encode.is_some();
                     }
                 }
             }
@@ -4113,6 +4194,18 @@ pub async fn run_worker() -> Result<()> {
                     let is_hevc_enc = enc.config.codec == encoder::Codec::Hevc;
                     let is_av1_enc = enc.config.codec == encoder::Codec::Av1;
                     let is_idr = rtp::detect_frame_type(data, is_hevc_enc, is_av1_enc) == 2;
+                    // Any keyframe — still-screen, repair, session start — is a
+                    // fresh picture to sharpen; a duplicate reports how much
+                    // refinement it still carried. See StaticRefine.
+                    if is_idr {
+                        static_refine.restart();
+                    } else if encoding_duplicate {
+                        if let Some(line) = static_refine.duplicate_encoded(
+                            packet_size as usize, frame_budget_bytes(&enc.config), Instant::now(),
+                        ) {
+                            println!("{line}");
+                        }
+                    }
                     if !first_idr_sent && !is_idr {
                         enc.request_idr();
                     } else {
@@ -4711,8 +4804,8 @@ pub async fn run() -> Result<()> {
     let mut timeout_streak = 0u32;
     // Throttle for the static-desktop diagnostic (see log_static_desktop).
     let mut last_static_log: Option<Instant> = None;
-    // When the last static-scene duplicate went out — see static_duplicate_is_due.
-    let mut last_static_dup: Option<Instant> = None;
+    // Still-screen duplicate pacing — see StaticRefine.
+    let mut static_refine = StaticRefine::new();
     // Stateful tick-tock for the damage-generator jiggle — alternates the
     // cursor between +1 and -1 each fire so it actually rests at a new
     // position for ~50 ms, guaranteeing DWM composites a fresh frame.
@@ -5622,6 +5715,8 @@ pub async fn run() -> Result<()> {
         }
         priority::set_streaming(client_connected); // mirrors run_worker (priority.rs)
         let mut texture_to_encode: Option<ID3D11Texture2D> = None;
+        // The cached frame re-sent on a still slot, not a new capture.
+        let mut encoding_duplicate = false;
 
         // WGC cursor note: `IsCursorCaptureEnabled(true)` is set on the
         // session so WGC composites the system cursor directly into the captured
@@ -5634,6 +5729,7 @@ pub async fn run() -> Result<()> {
                 // the WGC pool frame was already flushed and released inside
                 // try_get_frame before this returns. Safe to encode from.
                 timeout_streak = 0;
+                static_refine.restart();
                 // Only when someone is watching — see the Worker loop's twin
                 // for the measurement. The duplicate-frame path below was
                 // always gated; this one was not, so an idle host encoded every
@@ -5689,12 +5785,13 @@ pub async fn run() -> Result<()> {
                 // with no client keeps NVENC hardware-idle (0% Video Encode,
                 // the Phase 11 signature).
                 // Cadence throttle only, and only once the picture is already
-                // sharp — see static_duplicate_is_due. Mirrors the Worker loop.
+                // sharp — see StaticRefine. Mirrors the Worker loop.
                 if client_connected
                     && video_learned
-                    && static_duplicate_is_due(timeout_streak, &mut last_static_dup)
+                    && static_refine.is_due(Instant::now())
                 {
                     texture_to_encode = capturer.cached_texture().cloned();
+                    encoding_duplicate = texture_to_encode.is_some();
                 }
             }
             // No ACCESS_LOST arm: WGC absorbs display mode transitions
@@ -5733,6 +5830,18 @@ pub async fn run() -> Result<()> {
                     let is_hevc_enc = enc.config.codec == encoder::Codec::Hevc;
                     let is_av1_enc = enc.config.codec == encoder::Codec::Av1;
                     let is_idr = rtp::detect_frame_type(data, is_hevc_enc, is_av1_enc) == 2;
+                    // Any keyframe — still-screen, repair, session start — is a
+                    // fresh picture to sharpen; a duplicate reports how much
+                    // refinement it still carried. See StaticRefine.
+                    if is_idr {
+                        static_refine.restart();
+                    } else if encoding_duplicate {
+                        if let Some(line) = static_refine.duplicate_encoded(
+                            packet_size as usize, frame_budget_bytes(&enc.config), Instant::now(),
+                        ) {
+                            println!("{line}");
+                        }
+                    }
                     // 2 = IDR, 5 = recovery via a re-pointed reference (RFI or LTR),
                     // 1 = P. See the Worker path for the full reasoning.
                     let frame_type = if is_idr {
@@ -5847,38 +5956,93 @@ mod tests {
         assert!(!s.take_due(at(30_000)), "re-sent a keyframe nothing had changed since");
     }
 
+    /// 4K120 at 83 Mbps: ~87 KB a frame, so "converged" is under ~2.7 KB.
+    const BUDGET: usize = 86_966;
+
     #[test]
-    fn a_static_scene_is_refined_at_full_rate_before_it_is_throttled() {
-        let mut last = None;
+    fn a_static_scene_is_refined_at_full_rate_until_the_encoder_stops_spending() {
+        let t0 = Instant::now();
+        let mut r = StaticRefine::new();
 
-        // Every slot of the convergence window submits, so CBR can spend the
-        // idle bitrate sharpening the still picture.
-        for streak in 1..=20u32 {
-            assert!(
-                static_duplicate_is_due(streak, &mut last),
-                "slot {streak} was throttled while the picture was still converging",
-            );
+        // Refining duplicates are tens of KB: every slot submits, so CBR can
+        // spend the idle bitrate sharpening the still picture.
+        for (i, bytes) in [84_000usize, 70_000, 52_000, 35_000, 9_000].into_iter().enumerate() {
+            assert!(r.is_due(t0), "slot {i} was throttled while the picture was still converging");
+            assert!(r.duplicate_encoded(bytes, BUDGET, t0).is_none());
         }
+        // Two small duplicates are not yet proof...
+        for _ in 0..2 {
+            assert!(r.is_due(t0));
+            r.duplicate_encoded(500, BUDGET, t0);
+        }
+        // ...a third makes it converged.
+        assert!(r.is_due(t0));
+        r.duplicate_encoded(480, BUDGET, t0);
 
-        // Past it, the very next slot is throttled — the image is already sharp
-        // and everything further is filler.
+        // Throttled from the next slot — everything further is padding...
+        assert!(!r.is_due(t0 + Duration::from_millis(10)), "kept paying full rate after convergence");
+        // ...but the stream is never silent: the keep-alive still comes due.
         assert!(
-            !static_duplicate_is_due(21, &mut last),
-            "kept paying full rate after the picture had converged",
-        );
-        assert!(!static_duplicate_is_due(5_000, &mut last));
-
-        // ...but the stream is never silent: the keep-alive still comes due, so
-        // the client keeps receiving a continuous bitstream.
-        last = last.map(|t: Instant| t.checked_sub(Duration::from_secs(1)).unwrap_or(t));
-        assert!(
-            static_duplicate_is_due(5_001, &mut last),
+            r.is_due(t0 + Duration::from_millis(210)),
             "keep-alive never fired — a long static scene would starve the decoder",
         );
     }
 
-    /// A fresh static episode gets its own full convergence window: motion
-    /// resets `timeout_streak`, and the throttle has to reset with it.
+    /// One large duplicate inside a run of small ones means the encoder found
+    /// more to refine: the run starts over.
+    #[test]
+    fn a_large_duplicate_breaks_the_converged_run() {
+        let t0 = Instant::now();
+        let mut r = StaticRefine::new();
+        for bytes in [500usize, 500, 40_000, 500, 500] {
+            assert!(r.is_due(t0));
+            r.duplicate_encoded(bytes, BUDGET, t0);
+        }
+        assert!(r.is_due(t0), "converged on a run the large duplicate had broken");
+    }
+
+    /// The bug of 2026-12-10: Echo's still-screen keyframe lands a second into
+    /// a still period, long after the episode converged, and was re-sharpened
+    /// at 5 fps for ~5 s. A keyframe must restart full-rate refinement.
+    #[test]
+    fn a_keyframe_on_a_still_screen_restores_full_rate() {
+        let t0 = Instant::now();
+        let mut r = StaticRefine::new();
+        for _ in 0..3 {
+            r.is_due(t0);
+            r.duplicate_encoded(400, BUDGET, t0);
+        }
+        assert!(!r.is_due(t0 + Duration::from_millis(50)), "precondition: throttled");
+
+        r.restart(); // the keyframe went out
+        assert!(
+            r.is_due(t0 + Duration::from_millis(60)),
+            "a keyframe on a still screen was left to sharpen at the keep-alive cadence",
+        );
+    }
+
+    /// Content the encoder never settles on must not hold a still screen at
+    /// full frame rate: the cap ends the episode whatever the sizes say.
+    #[test]
+    fn refinement_is_capped_and_the_cap_is_reported() {
+        let t0 = Instant::now();
+        let mut r = StaticRefine::new();
+        let mut reports = 0;
+        for _ in 0..StaticRefine::MAX_FULL_RATE {
+            assert!(r.is_due(t0));
+            reports += r.duplicate_encoded(60_000, BUDGET, t0).is_some() as u32;
+        }
+        assert_eq!(reports, 1, "the capped episode must be logged exactly once");
+        assert!(!r.is_due(t0 + Duration::from_millis(10)), "the cap did not end full-rate refinement");
+
+        // A second capped episode inside a minute is not logged again.
+        r.restart();
+        for _ in 0..StaticRefine::MAX_FULL_RATE {
+            r.is_due(t0);
+            assert!(r.duplicate_encoded(60_000, BUDGET, t0 + Duration::from_secs(5)).is_none());
+        }
+    }
+
     #[test]
     fn a_send_drop_episode_logs_once_then_summarises() {
         let t0 = Instant::now();
@@ -5916,18 +6080,21 @@ mod tests {
         assert_eq!(lines, 3, "start + two 30 s heartbeats, nothing per drop");
     }
 
+    /// A fresh static episode gets its own full convergence window: a real
+    /// frame restarts refinement just as a keyframe does.
     #[test]
     fn motion_restores_full_rate_for_the_next_static_episode() {
-        let mut last = None;
-        for streak in 1..=200u32 {
-            static_duplicate_is_due(streak, &mut last);
+        let t0 = Instant::now();
+        let mut r = StaticRefine::new();
+        for _ in 0..StaticRefine::MAX_FULL_RATE {
+            r.is_due(t0);
+            r.duplicate_encoded(400, BUDGET, t0);
         }
-        assert!(!static_duplicate_is_due(201, &mut last), "precondition: throttled");
+        assert!(!r.is_due(t0 + Duration::from_millis(10)), "precondition: throttled");
 
-        // A real frame arrived; the caller resets the streak to 0 and the next
-        // static slot starts counting again from 1.
+        r.restart(); // a real captured frame
         assert!(
-            static_duplicate_is_due(1, &mut last),
+            r.is_due(t0 + Duration::from_millis(20)),
             "a new static episode must refine at full rate, not inherit the throttle",
         );
     }

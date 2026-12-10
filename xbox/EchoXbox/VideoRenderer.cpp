@@ -1497,7 +1497,47 @@ void VideoRenderer::IdleWait() noexcept {
 }
 
 void VideoRenderer::PresentLoop() noexcept {
+    // Whether this thread holds a compositor slot it has not presented into.
+    //
+    // The frame-latency waitable counts slots: a successful wait takes one,
+    // and the compositor gives one back only when a PRESENTED frame retires.
+    // So waits and presents must pair one-to-one. Waiting again while still
+    // holding a slot (no new frame came, nothing was presented) would block
+    // the full 100 ms cap for a slot that is never coming back -- and the next
+    // frame would sit behind that wait.
+    //
+    // A local is enough: the waitable is created before this thread starts
+    // and closed only after it is joined (CreateForPanel / Shutdown), and a
+    // device-lost renderer is replaced whole, never re-plumbed under a
+    // running loop.
+    bool slotHeld = false;
+
     while (m_running.load(std::memory_order_acquire)) {
+        // ── Wait for the compositor, THEN take the newest frame ────────────
+        //
+        // This used to be the other way round: pull a frame, draw it, and only
+        // then wait for the compositor. Any frame that finished decoding during
+        // that wait was shown one pass later than it could have been, behind a
+        // picture it had already superseded -- up to a refresh (8.3 ms at
+        // 120 Hz) whenever the compositor was the slow side. Waiting first
+        // means the pull below sees the newest frame there is at the moment a
+        // present can actually go out.
+        //
+        // Still the ONLY pacer: at MaximumFrameLatency 1 there is never more
+        // than one frame in flight and the loop cannot spin. Deliberately
+        // OUTSIDE m_lock, which the old placement held for the whole wait and
+        // so made Resize() on the UI thread queue behind the compositor. The
+        // 100 ms cap keeps a stalled compositor (or a dead device, whose
+        // waitable may never signal) from making this thread unkillable: a
+        // timeout falls through and presents anyway, exactly as before, and
+        // Shutdown's join waits at most that long.
+        if (m_frameLatencyWaitable && !slotHeld) {
+            echo::ScopedStage timing(m_waitTime);
+            slotHeld = WaitForSingleObjectEx(m_frameLatencyWaitable.get(), 100, FALSE)
+                       == WAIT_OBJECT_0;
+        }
+        if (!m_running.load(std::memory_order_acquire)) break;
+
         std::unique_lock<std::mutex> guard(m_lock);
         if (!m_swapChain) break;
 
@@ -1614,17 +1654,8 @@ void VideoRenderer::PresentLoop() noexcept {
         // the worst moment of the session. That, and not the network, is
         // where the lag-then-race came from.
         //
-        // The waitable object stays, and is now the ONLY pacer: it blocks
-        // until the compositor is ready for another frame, so at
-        // MaximumFrameLatency 1 there is never more than one frame in flight
-        // and the loop cannot spin. The 100 ms cap keeps a stalled compositor
-        // from making this thread unkillable.
-        if (m_frameLatencyWaitable) {
-            echo::ScopedStage timing(m_waitTime);
-            WaitForSingleObjectEx(m_frameLatencyWaitable.get(), 100, FALSE);
-        }
-        if (!m_running.load(std::memory_order_acquire)) break;
-
+        // The compositor slot for this present was taken at the top of the
+        // loop, BEFORE the frame was pulled -- see "Wait for the compositor".
         DXGI_PRESENT_PARAMETERS params{};
         // ALLOW_TEARING is only legal at SyncInterval 0, and only on a swap
         // chain created with the matching flag: passing it otherwise is an
@@ -1637,8 +1668,12 @@ void VideoRenderer::PresentLoop() noexcept {
         m_presentTime.Add(std::chrono::steady_clock::now() - presentStart);
         if (SUCCEEDED(hr)) {
             m_presented.fetch_add(1, std::memory_order_relaxed);
+            slotHeld = false;   // spent: the next pass waits for a new one
             continue;
         }
+        // Every failure below leaves `slotHeld` alone: a refused present
+        // queued nothing, so the compositor never returns a slot for it, and
+        // waiting again would cost the full 100 ms cap.
 
         // ── A failed present must never be fatal ─────────────────────────
         //
