@@ -2625,9 +2625,14 @@ fn log_static_desktop(
 ///   of paying for twenty.
 /// - **A hard cap of `MAX_FULL_RATE` duplicates**, whatever the sizes say, so
 ///   content the encoder never settles on cannot hold a still screen at full
-///   frame rate. The post-keyframe refinement measured above is ~25 frames, so
-///   30 covers it; a capped episode is logged (at most once a minute) so the
-///   cap can be raised on evidence.
+///   frame rate. A capped episode is logged (at most once a minute) so the
+///   cap can be raised on evidence -- and it was: 30 (2026-12-10 morning)
+///   capped every eligible still-screen keyframe of a 4K120 HDR10 Xbox
+///   session that afternoon, with frame 30 still 16-23 KB against a ~2.7 KB
+///   threshold. Real desktop content refines for longer than the ~20 frames
+///   the synthetic card in `encode_bench` needs. 60 = half a second at 120
+///   fps. Spatial AQ (`nvenc_aq`) never converges at all (duplicates sit at
+///   ~5 KB), so with it on every episode ends here.
 struct StaticRefine {
     /// Duplicates sent at full rate since the last real frame or keyframe.
     full_rate_sent: u32,
@@ -2639,7 +2644,7 @@ struct StaticRefine {
 }
 
 impl StaticRefine {
-    const MAX_FULL_RATE: u32 = 30;
+    const MAX_FULL_RATE: u32 = 60;
     const CONVERGED_RUN: u32 = 3;
     /// A duplicate under budget / 32 carries no more refinement. At 4K120 and
     /// 83 Mbps that is ~2.7 KB against ~500 B converged and ~85 KB refining.

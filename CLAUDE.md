@@ -125,13 +125,15 @@ at the Xbox settings, 4K120 HEVC Main10 HDR10, 83,488 Kbps, on an idle RTX 5070:
   and break the 120 fps budget. Stay on P1.
 - **Spatial AQ is a real trade, so it is opt-in.** It also stops still screens
   from converging: duplicates sit at ~5 KB instead of <1 KB, so every still
-  episode hits `StaticRefine`'s 30-frame cap and the keep-alive costs ~200
+  episode hits `StaticRefine`'s full-rate cap and the keep-alive costs ~200
   Kbps instead of ~20. No visible shimmer (0.01-0.03% of samples move by one
   code value per duplicate).
 - **The intra-refresh sweep does not block still-screen convergence**: its first
   wave starts ~300 frames after a keyframe (then one ~92 KB frame per cycle).
   The production `🔍 Still screen: refinement capped` lines are real desktop
-  content still refining at frame 30 (16-23 KB), not the sweep.
+  content still refining at frame 30 (16-23 KB), not the sweep, so
+  `StaticRefine::MAX_FULL_RATE` is now **60** (half a second at 120 fps).
+  `intra_refresh` stays true.
 
 ## 2026-11-15: **NVIDIA driver installed mid-run + the Master that would not die** (fixed + deployed)
 
