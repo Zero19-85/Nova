@@ -2,6 +2,7 @@
 name = "nova-core"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Protocol and identity shared by the Nova host and the Echo client"
 
 # The TLS crypto provider, chosen at build time. Provider selection is local and

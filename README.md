@@ -478,8 +478,8 @@ Copy-Item -Recurse "C:\VDD.Control.25.7.23" ".\VirtualDisplayDriver"
 ```
 
 **What the installer does:**
-1. Copies `nova-server.exe`, `nova_shim.dll`, `nova-relay.exe` + `install-relay.ps1`, and `VirtualDisplayDriver\` to `{app}`
-2. Runs `devcon.exe install MttVDD.inf Root\MttVDD` — installs the driver under the installer's elevated token
+1. Copies `nova-server.exe`, `nova_shim.dll`, `nova-relay.exe` + `install-relay.ps1`, `VirtualDisplayDriver\`, and the licence files (`LICENSE-MIT`, `LICENSE-APACHE`, `THIRD_PARTY_NOTICES.md`, `licenses\`) to `{app}`
+2. Runs `nova-server.exe --install-vdd` — Nova creates the `Root\MttVDD` device and installs `MttVDD.inf` itself through SetupAPI, under the installer's elevated token (no `devcon.exe`; an upgrade updates the existing device instead of adding a second). The uninstaller runs `--uninstall-vdd`.
 3. Runs `nova-server.exe --install-service` — registers **NovaService** (LocalSystem, auto-start) and removes any legacy scheduled task
 4. Starts the service, which spawns the Worker into the current session
 5. Registers the Echo signalling relay (`NovaEchoRelay`) and fills `[echo.signaling]` in `nova.toml` only where it is blank
@@ -524,7 +524,7 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 - **A phone must see the host on Wi-Fi once before it can stream over cellular.** The public endpoint travels in the mDNS record, and mDNS is local-only — so there is no way for a phone that has never been on the network to learn where to dial. Pair at home, then it works from anywhere.
 - **Zero-config WAN needs UPnP enabled on the router**, and cannot work at all behind carrier-grade NAT. Nova detects both and says which; the fallback is a forwarded port plus `advertise_url`.
 - **Cursor on the secure desktop** is blended manually on the DDA path (all shape types, SDR + HDR); minor visual differences vs. DWM compositing are possible during UAC/lock-screen interludes.
-- **Bundled Virtual Audio Driver (MTT) cannot load** under Secure Boot — it is code-signed but not Microsoft attestation-signed (device problem code 52). Steam Streaming Speakers or NVIDIA Virtual Audio serve as the ghost sink instead; do not work around this by disabling Secure Boot.
+- **No virtual audio driver is bundled.** MTT's Virtual Audio Driver is code-signed but not Microsoft attestation-signed, so it cannot load under Secure Boot (device problem code 52), and Nova no longer ships it. Steam Streaming Speakers or NVIDIA Virtual Audio serve as the ghost sink instead; do not work around this by disabling Secure Boot.
 - **Scheduled-task deployment** (`--install`) still works but cannot capture the secure desktop or lock screen, and does not get the Master/Worker split — the service deployment is required for those.
 - **Echo's clients have no Opus packet-loss concealment.** Android's `MediaCodec` exposes no concealment entry point, and the Xbox renders a lost packet as silence too, so a lost audio packet is a 20 ms gap rather than an extrapolated one. Loss is reported separately from silence so the two are never confused. Software PLC is on the backlog.
 - **Echo's A/V sync costs input latency** when enabled — it works by holding video back. Off by default; leave it off while playing.
@@ -597,3 +597,45 @@ low-latency peripheral passthrough: a wheel, a flight stick or a wireless
 dongle appears only in that client's session, with no input bleeding into
 another seat or onto the local desktop. Today VirtualHere runs alongside Nova
 as a separate tool ([see above](#usb-peripherals-over-the-network--virtualhere)).
+Nova will support VirtualHere, not bundle it: VirtualHere will still be
+obtained from, and licensed by, its publisher.
+
+---
+
+## License
+
+Nova and Echo are licensed under either of
+
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option. Copyright (c) 2026 Bobby "Zero" Spicer.
+
+Unless you explicitly state otherwise, any contribution you intentionally
+submit for inclusion in this project, as defined in the Apache-2.0 license,
+is dual licensed as above, without any additional terms or conditions.
+
+### Credits and third-party software
+
+Nova stands on other people's work. The headless virtual monitor is the
+[Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+by MikeTheTech and contributors (MIT). NVENC encoding uses NVIDIA's Video Codec
+SDK (MIT). Echo for Xbox decodes with [FFmpeg](https://ffmpeg.org) (LGPL-2.1) and
+encodes the microphone with [Opus](https://opus-codec.org) (BSD). Hundreds of
+open-source Rust crates do the rest. Every component, its licence and its
+authors are listed in **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**.
+
+Software that Nova *supports* but does not include (VirtualHere, ViGEmBus,
+VB-Audio Virtual Cable, Steam Streaming Speakers) comes from its own publisher
+under its own licence. Nova does not distribute or license it.
+
+### Security and privacy
+
+Nova's service runs as SYSTEM, so please report vulnerabilities privately; see
+[SECURITY.md](SECURITY.md). Nova and Echo collect no data; see
+[PRIVACY.md](PRIVACY.md).
+
+NVIDIA, GeForce, GameStream and NVENC are trademarks of NVIDIA Corporation; Xbox
+and Windows are trademarks of Microsoft. Nova is an independent project, not
+affiliated with or endorsed by NVIDIA, Microsoft, VirtualHere or the Moonlight
+project.

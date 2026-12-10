@@ -53,6 +53,24 @@ pub mod tray;
 mod virtual_display;
 mod wol;
 
+/// `nova-server.exe --install-vdd`: install (or update) the virtual display
+/// driver from the package beside the exe. Returns whether Windows asked for
+/// a restart. Native SetupAPI, so the installer ships no devcon.exe.
+pub fn install_vdd_driver() -> std::result::Result<bool, String> {
+    let vd = virtual_display::VirtualDisplay::new();
+    let inf = vd
+        .bundled_inf()
+        .ok_or_else(|| "no MttVDD.inf for this CPU architecture under VirtualDisplayDriver\\".to_string())?;
+    println!("📦 Installing from {}", inf.display());
+    virtual_display::VirtualDisplay::install_driver(&inf)
+}
+
+/// `nova-server.exe --uninstall-vdd`: remove every `Root\MttVDD` device.
+/// Returns how many were removed.
+pub fn uninstall_vdd_driver() -> std::result::Result<u32, String> {
+    virtual_display::VirtualDisplay::remove_driver_devices()
+}
+
 use clap::Parser;
 // Trait for the capture manager's per-frame surface (width()/height()/origin()/
 // device()/try_get_frame()/rebind()) — the concrete backend behind it is the
@@ -4787,7 +4805,7 @@ pub async fn run() -> Result<()> {
 
         // Pre-activate the virtual display as soon as /launch or /resume has
         // recorded a target mode — well before RTSP PLAY/control-connect.
-        // The devcon/CCD switch in activate_for_stream is slow enough that
+        // The SetupAPI/CCD switch in activate_for_stream is slow enough that
         // doing it after the control stream connects can stall long enough
         // for Moonlight to drop the connection before the first frame goes
         // out. Doing it here, during the handshake gap, gives it that time

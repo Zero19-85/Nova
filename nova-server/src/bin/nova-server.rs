@@ -202,6 +202,40 @@ fn main() {
             }
         }
 
+        // Virtual display driver install/removal, run by the installer and
+        // uninstaller. Native SetupAPI in-process (virtual_display.rs), which
+        // is why the installer no longer ships Microsoft's devcon.exe.
+        Some("--install-vdd") => {
+            nova_server::debug::init_debug_logger();
+            println!("=== Nova Virtual Display Driver Install ===");
+            match nova_server::install_vdd_driver() {
+                Ok(reboot) => {
+                    println!("✅ Virtual Display Driver installed (Root\\MttVDD){}",
+                        if reboot { " — Windows asks for a restart to finish" } else { "" });
+                    nova_server::debug::exit(0);
+                }
+                Err(e) => {
+                    println!("❌ Virtual Display Driver install failed: {e}");
+                    nova_server::debug::exit(1);
+                }
+            }
+        }
+
+        Some("--uninstall-vdd") => {
+            nova_server::debug::init_debug_logger();
+            println!("=== Nova Virtual Display Driver Removal ===");
+            match nova_server::uninstall_vdd_driver() {
+                Ok(n) => {
+                    println!("✅ Removed {n} Root\\MttVDD device(s)");
+                    nova_server::debug::exit(0);
+                }
+                Err(e) => {
+                    println!("❌ Virtual Display Driver removal failed: {e}");
+                    nova_server::debug::exit(1);
+                }
+            }
+        }
+
         Some("--uninstall-service") => {
             nova_server::debug::init_debug_logger();
             println!("=== Nova Service Uninstall ===");

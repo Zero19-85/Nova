@@ -2,6 +2,7 @@
 name = "echo-client"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Echo — Nova's native client (headless CLI)"
 
 # A library plus a thin CLI over it, rather than one binary. The library half is
