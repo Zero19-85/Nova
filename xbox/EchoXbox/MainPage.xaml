@@ -652,6 +652,26 @@
                             </StackPanel>
                         </Border>
 
+                        <!-- Frame pacing. Immediate is the default and what
+                             every session used before this existed; Smooth is
+                             opt-in. See MainPage::OnSmoothPacingToggled and
+                             VideoRenderer::SetSmoothPacing. -->
+                        <Border Style="{StaticResource IonCard}">
+                            <StackPanel Spacing="14">
+                                <TextBlock Text="FRAME PACING"
+                                           Style="{StaticResource IonLabel}" />
+                                <ToggleSwitch x:Name="SmoothPacingToggle"
+                                              IsOn="False"
+                                              OnContent="Smooth (display-synced)"
+                                              OffContent="Immediate (lowest latency)"
+                                              Foreground="{StaticResource IonText}"
+                                              Toggled="OnSmoothPacingToggled" />
+                                <TextBlock Style="{StaticResource IonTelemetry}"
+                                           TextWrapping="Wrap"
+                                           Text="Immediate shows each frame the moment it is decoded, for the lowest latency. Smooth shows the newest frame at every display refresh, which evens out network jitter at the cost of up to one refresh of extra latency. Applies immediately, even mid-stream. Remembered across restarts." />
+                            </StackPanel>
+                        </Border>
+
                         <Border Style="{StaticResource IonCard}">
                             <StackPanel Spacing="14">
                                 <TextBlock Text="MICROPHONE PASSTHROUGH"
@@ -706,6 +726,20 @@
                                         Style="{StaticResource IonButton}"
                                         HorizontalAlignment="Left"
                                         Click="OnRescanClick" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource IonCard}">
+                            <StackPanel Spacing="14">
+                                <TextBlock Text="ABOUT" Style="{StaticResource IonLabel}" />
+                                <TextBlock Style="{StaticResource IonTelemetry}"
+                                           TextWrapping="Wrap"
+                                           Text="Version, and the licences of the open-source software Echo includes: FFmpeg (LGPL 2.1 or later) and Opus (BSD)." />
+                                <Button x:Name="OpenLicensesButton"
+                                        Content="About and licenses"
+                                        Style="{StaticResource IonButton}"
+                                        HorizontalAlignment="Left"
+                                        Click="OnLicensesClick" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -809,6 +843,91 @@
                                                Margin="0,0,26,0" />
                                 </ScrollViewer>
                             </Grid>
+                        </Border>
+                    </Grid>
+                </Grid>
+            </Grid>
+
+            <!-- ===== About / Licenses ====================================
+                 Reached from Settings' About card; B or Close returns there.
+                 The texts are read from Assets\Licenses in the package (see
+                 MainPage::ShowLicenses), so this shows exactly what ships. -->
+            <Grid x:Name="LicensesRoot" Visibility="Collapsed"
+                  Canvas.ZIndex="125"
+                  Background="{StaticResource IonVoid}">
+                <Grid Margin="150,90">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Margin="0,0,0,24">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="26">
+                            <Rectangle Width="6" Height="70"
+                                       Fill="{StaticResource IonAccent}"
+                                       VerticalAlignment="Center" />
+                            <TextBlock Text="ABOUT AND LICENSES"
+                                       Foreground="{StaticResource IonText}"
+                                       FontSize="{StaticResource EchoHeadingSize}"
+                                       FontWeight="SemiBold"
+                                       CharacterSpacing="120"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                        <Button Grid.Column="1"
+                                x:Name="LicensesCloseButton"
+                                Content="Close"
+                                Style="{StaticResource IonPrimaryButton}"
+                                Click="OnLicensesCloseClick"
+                                VerticalAlignment="Center" />
+                    </Grid>
+
+                    <TextBlock Grid.Row="1" x:Name="AboutVersionText"
+                               Text=""
+                               Style="{StaticResource IonTelemetry}"
+                               Foreground="{StaticResource IonBlue}"
+                               TextWrapping="Wrap"
+                               Margin="0,0,0,24" />
+
+                    <Grid Grid.Row="2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="32" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0" Spacing="16">
+                            <Button x:Name="LicenseFfmpegButton"
+                                    Content="FFmpeg"
+                                    Width="320"
+                                    Style="{StaticResource IonButton}"
+                                    Click="OnLicenseFfmpegClick" />
+                            <Button x:Name="LicenseOpusButton"
+                                    Content="Opus"
+                                    Width="320"
+                                    Style="{StaticResource IonButton}"
+                                    Click="OnLicenseOpusClick" />
+                        </StackPanel>
+
+                        <!-- Focusable and engageable like DiagnosticsScroller,
+                             so the pad can scroll a 27 KB licence text. -->
+                        <Border Grid.Column="2" Style="{StaticResource IonCard}">
+                            <ScrollViewer x:Name="LicensesScroller"
+                                          VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollMode="Disabled"
+                                          IsTabStop="True"
+                                          IsFocusEngagementEnabled="True"
+                                          UseSystemFocusVisuals="True">
+                                <TextBlock x:Name="LicensesText"
+                                           Text=""
+                                           Style="{StaticResource IonTelemetry}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,0,26,0" />
+                            </ScrollViewer>
                         </Border>
                     </Grid>
                 </Grid>

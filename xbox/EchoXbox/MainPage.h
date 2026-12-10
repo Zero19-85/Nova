@@ -34,6 +34,11 @@ namespace winrt::EchoXbox::implementation
         void OnSettingsClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnSettingsCloseClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnHdrToggled(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
+        void OnSmoothPacingToggled(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
+        void OnLicensesClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
+        void OnLicensesCloseClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
+        void OnLicenseFfmpegClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
+        void OnLicenseOpusClick(IInspectable const&, Windows::UI::Xaml::RoutedEventArgs const&);
         void OnMicLevelChanged(IInspectable const&,
                                Windows::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventArgs const&);
         void OnBitrateChanged(IInspectable const&,
@@ -134,6 +139,13 @@ namespace winrt::EchoXbox::implementation
         void LoadHdrPreference();             // UI thread
         void SaveHdrPreference(bool on);      // UI thread
         void LoadMicPreference();             // UI thread
+        // Smooth (display-synced) pacing; off = immediate. LocalSettings
+        // "smoothPacing", absent = off. Applied live to the renderer.
+        void LoadPacingPreference();          // UI thread
+        // The About / Licenses screen, reached from Settings. UI thread.
+        void ShowLicenses();
+        void HideLicenses();
+        void ShowLicenseText(wchar_t const* notice, wchar_t const* licence);
         void ApplyMicLevel(uint32_t level);   // UI thread; both mic sliders end here
         /// Ask the console to switch transfer function, best-effort, and report
         /// what it actually did. BLOCKING — background thread only. Never
@@ -266,6 +278,8 @@ namespace winrt::EchoXbox::implementation
         bool m_appDrawerOpen = false;
         bool m_actionMenuOpen = false;
         bool m_settingsOpen = false;
+        bool m_licensesOpen = false;
+        bool m_smoothPacing = false;
         bool m_endStreamOpen = false;
 
         // ── A-gesture state ────────────────────────────────────────────────

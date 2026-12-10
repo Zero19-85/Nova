@@ -2135,3 +2135,34 @@ router.
 PRESS A TO WAKE. Press A: amber WAKING..., countdown on the status line, PC
 wakes, card turns ONLINE with `IS AWAKE` toast. Diagnostics log shows
 `wake        6 magic packets for 30:56:0F:44:51:E5 ...`.
+
+## 24. Present loop, pacing toggle, licences (2026-12-10, branch `release/0.1.6.0`) — built, console test OWED
+
+- **Compositor wait moved to the top of `PresentLoop`**, before the newest
+  frame is pulled and outside `m_lock`. A local `slotHeld` pairs one waitable
+  wait with one successful present; without it every idle pass would block
+  the full 100 ms cap for a slot that never comes back.
+- **The decoder wakes the present loop** (`FrameSignal`, VideoDecoder.h). The
+  feed thread raises an auto-reset event after each successful Submit;
+  `WaitForFrame` sleeps on it (16 ms safety cap) instead of the 1 ms
+  `IdleWait` poll. Only decoders with `OutputReadyAfterSubmit()` signal
+  (FFmpeg: yes; the MF fallback keeps polling). The event is cleared BEFORE
+  each pull, never after. Shared ownership so a renderer rebuilt after device
+  loss is never signalled through a dangling pointer. Diagnostics log line:
+  `present     woken by the decoder on each frame`.
+- **Settings → FRAME PACING**: Immediate (default, SyncInterval 0 + tearing,
+  unchanged behaviour) or Smooth (SyncInterval 1: with MaximumFrameLatency 1
+  the waitable opens once per refresh and the newest decoded frame is shown —
+  Moonlight's display-locked mode). LocalSettings `smoothPacing`, absent =
+  off, applied live. Diagnostics: `sync 1 (smooth)` / `sync 0 (immediate)`.
+- **Colour-conversion shader is full fp32** (`min16float` was fp16 on RDNA2;
+  10-bit PQ dark gradients rounded). Constant-buffer layout verified identical.
+- **Settings → ABOUT → About and licenses**: version from the package plus the
+  texts in `Assets\Licenses` (FFmpeg 7.1 notice + LGPL-2.1, libopus 1.5.2
+  notice + BSD-3 and patent notice), read from the package at runtime. B
+  returns to Settings.
+
+**Test.** Diagnostics shows the `present woken by the decoder` line and
+`sync 0 (immediate)`; the §20 `wait` stage keeps its meaning. Toggle Smooth
+mid-stream: `sync 1 (smooth)`, even motion on a pan. Open About and licenses,
+scroll both texts with the pad, B back to Settings.

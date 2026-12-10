@@ -170,7 +170,22 @@ public:
 
     // Install the decoder. Until this is set the renderer shows a solid
     // background; once frames arrive it holds the last one between them.
-    void SetFrameSource(FrameSource source) noexcept;
+    // `signalled` = the decoder raises FrameReadySignal() after every Submit
+    // (VideoDecoder::OutputReadyAfterSubmit), so the loop sleeps until then
+    // instead of polling every millisecond.
+    void SetFrameSource(FrameSource source, bool signalled = false) noexcept;
+
+    /// The event a signalling decoder raises. Hand it to
+    /// VideoDecoder::SetFrameSignal; see FrameSignal for why it is shared.
+    std::shared_ptr<FrameSignal> FrameReadySignal() const noexcept { return m_frameSignal; }
+
+    /// Pacing. Off (the default) = immediate: SyncInterval 0 with tearing
+    /// where offered, every frame shown the moment it is decoded, lowest
+    /// latency. On = smooth: SyncInterval 1, the newest decoded frame shown at
+    /// each refresh, an even cadence for up to one refresh more latency.
+    /// Takes effect on the next present; safe from any thread.
+    void SetSmoothPacing(bool on) noexcept;
+    bool SmoothPacing() const noexcept { return m_smoothPacing.load(std::memory_order_relaxed); }
 
     /// The CODED size of the decoded picture, which is not the size of the
     /// texture it arrives in — a decoder surface is allocated at the aligned
@@ -198,7 +213,11 @@ public:
     void ResetTiming() noexcept {
         m_pullTime.Reset(); m_drawTime.Reset(); m_waitTime.Reset(); m_presentTime.Reset();
     }
-    uint32_t SyncInterval()    const noexcept { return m_syncInterval.load(std::memory_order_relaxed); }
+    // The interval presents actually use: 1 under Smooth pacing, otherwise
+    // the immediate interval (0, or 1 if DXGI refused 0).
+    uint32_t SyncInterval()    const noexcept {
+        return SmoothPacing() ? 1u : m_syncInterval.load(std::memory_order_relaxed);
+    }
     uint32_t LastPresentError() const noexcept { return m_lastPresentHr.load(std::memory_order_relaxed); }
     /// What the compositor was told is in the back buffer, and whether it
     /// agreed. **This is the line that explains a washed-out HDR picture**:
@@ -275,6 +294,9 @@ private:
 
     void PresentLoop() noexcept;
     void IdleWait() noexcept;   // 1 ms, high-resolution; never a hot spin
+    // Nothing to show: sleep until the decoder signals a picture (or, for a
+    // decoder that cannot signal, IdleWait).
+    void WaitForFrame() noexcept;
     bool CreateSwapChainSurfaces() noexcept;
     bool EnsureShaderPipeline() noexcept;
     bool EnsurePlaneViews(ID3D11Texture2D* frame, uint32_t slice,
@@ -365,6 +387,15 @@ private:
     // to 1 if DXGI refuses it, so an unsupported configuration costs one
     // rejected present rather than the whole picture.
     std::atomic<uint32_t> m_syncInterval{ 0 };
+    // See SetSmoothPacing. Overrides m_syncInterval without touching it, so
+    // turning Smooth off returns to whatever immediate mode DXGI accepted.
+    std::atomic<bool> m_smoothPacing{ false };
+    // Created with the renderer, so it exists before the present thread does
+    // and outlives it; see FrameSignal.
+    std::shared_ptr<FrameSignal> m_frameSignal = std::make_shared<FrameSignal>();
+    // Whether the installed source raises m_frameSignal. Written with the
+    // source (UI thread), read by the present thread.
+    std::atomic<bool> m_sourceSignalled{ false };
     // The last present failure, for the diagnostics panel. A silent renderer
     // thread is exactly what made this class of bug expensive to find.
     std::atomic<uint32_t> m_lastPresentHr{ 0 };

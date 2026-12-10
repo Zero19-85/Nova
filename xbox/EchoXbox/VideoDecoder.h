@@ -26,12 +26,26 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include <d3d11_4.h>
 #include <winrt/base.h>
 
 namespace echo {
+
+// "A picture may be ready": raised by the feed thread after a successful
+// Submit, waited on by the renderer's present loop instead of polling.
+//
+// Shared ownership on purpose. The renderer creates it and the decoder holds a
+// copy, so a feed thread still inside Submit when the renderer is rebuilt (a
+// GPU device loss) signals an event nobody waits on, never a freed renderer.
+// Auto-reset: one wake per raise, and a raise that lands while the loop is busy
+// stays set until the loop next waits, so none is lost.
+struct FrameSignal {
+    winrt::handle event{ CreateEventExW(nullptr, nullptr, 0, EVENT_ALL_ACCESS) };
+    void Raise() const noexcept { if (event) SetEvent(event.get()); }
+};
 
 // What the renderer must know to turn YCbCr into RGB correctly.
 //
@@ -106,6 +120,28 @@ public:
     /// Per-stage timing histograms, one line per stage (StageTimer.h, §18.3).
     /// Not const: reading clears the "worst this second" figure.
     virtual std::wstring TimingReport() noexcept { return {}; }
+
+    /// True when a successful Submit leaves the decoded picture ready for the
+    /// very next TryGetFrame. Only then can the renderer sleep until a Submit
+    /// instead of polling: FFmpeg decodes inside avcodec_send_packet (low
+    /// delay, one thread, no reordering), while an MFT may hand its output
+    /// back some time after the input, so the MF path keeps the 1 ms poll.
+    virtual bool OutputReadyAfterSubmit() const noexcept { return false; }
+
+    /// Install the renderer's signal. Set before the feed thread starts
+    /// (StartDecoder runs before Connect) and never changed while it runs.
+    void SetFrameSignal(std::shared_ptr<FrameSignal> signal) noexcept {
+        m_frameSignal = std::move(signal);
+    }
+
+    /// Called by the feed thread after a successful Submit, outside the
+    /// decoder's lock, so the woken renderer does not queue behind it.
+    void NotifySubmitted() const noexcept {
+        if (m_frameSignal) m_frameSignal->Raise();
+    }
+
+private:
+    std::shared_ptr<FrameSignal> m_frameSignal;
 };
 
 }  // namespace echo

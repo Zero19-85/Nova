@@ -325,6 +325,7 @@ namespace winrt::EchoXbox::implementation
         // no-change guard.
         LoadHdrPreference();
         LoadMicPreference();
+        LoadPacingPreference();
         BuildOverlayChoices();
         // After the buttons exist, so the stored mode can light them up.
         LoadStreamPreference();
@@ -449,7 +450,7 @@ namespace winrt::EchoXbox::implementation
     bool MainPage::GesturesArmed()
     {
         return !m_streaming && !m_overlayOpen && !m_actionMenuOpen &&
-               !m_settingsOpen && !m_diagnosticsOpen && !m_endStreamOpen &&
+               !m_settingsOpen && !m_diagnosticsOpen && !m_licensesOpen && !m_endStreamOpen &&
                PinPanel().Visibility() == Visibility::Collapsed;
     }
 
@@ -462,7 +463,7 @@ namespace winrt::EchoXbox::implementation
     bool MainPage::PadOwnedByStream()
     {
         return m_streaming && !m_overlayOpen && !m_actionMenuOpen &&
-               !m_settingsOpen && !m_diagnosticsOpen && !m_endStreamOpen &&
+               !m_settingsOpen && !m_diagnosticsOpen && !m_licensesOpen && !m_endStreamOpen &&
                PinPanel().Visibility() == Visibility::Collapsed;
     }
 
@@ -790,6 +791,9 @@ namespace winrt::EchoXbox::implementation
                 } else if (m_endStreamOpen) {
                     HideEndStream();
                     args.Handled(true);
+                } else if (m_licensesOpen) {
+                    HideLicenses();
+                    args.Handled(true);
                 } else if (m_diagnosticsOpen) {
                     HideDiagnostics();
                     args.Handled(true);
@@ -1020,6 +1024,7 @@ namespace winrt::EchoXbox::implementation
     {
         m_renderer = std::make_unique<echo::VideoRenderer>();
         const auto facts = m_renderer->Initialize(VideoPanel());
+        m_renderer->SetSmoothPacing(m_smoothPacing);
 
         std::wstring report;
         wchar_t line[160]{};
@@ -1103,6 +1108,7 @@ namespace winrt::EchoXbox::implementation
         m_renderer.reset();
         m_renderer = std::make_unique<echo::VideoRenderer>();
         const auto facts = m_renderer->Initialize(VideoPanel());
+        m_renderer->SetSmoothPacing(m_smoothPacing);
         if (!facts.ok) {
             Append(hstring(L"renderer    rebuild FAILED: " + facts.note));
             return false;
@@ -1885,6 +1891,145 @@ namespace winrt::EchoXbox::implementation
     void MainPage::OnSettingsCloseClick(IInspectable const&, RoutedEventArgs const&)
     {
         HideSettings();
+    }
+
+    // ── Pacing: Immediate (default) or Smooth ───────────────────────────────
+    //
+    // Immediate shows each frame the moment it is decoded (SyncInterval 0,
+    // tearing where the console offers it): the lowest latency, and what every
+    // session used before this setting existed. Smooth presents at the display
+    // refresh, showing the newest decoded frame each time: an even cadence for
+    // network jitter, at up to one refresh of extra latency. Absent = off, so
+    // nobody's latency changes unless they ask. Applied live: the renderer
+    // reads it on every present.
+    void MainPage::LoadPacingPreference()
+    {
+        try {
+            auto settings = ApplicationData::Current().LocalSettings().Values();
+            if (settings.HasKey(L"smoothPacing")) {
+                m_smoothPacing = unbox_value_or<bool>(settings.Lookup(L"smoothPacing"), false);
+            }
+        } catch (...) {
+            m_smoothPacing = false;
+        }
+        try {
+            SmoothPacingToggle().IsOn(m_smoothPacing);
+        } catch (...) {
+        }
+    }
+
+    void MainPage::OnSmoothPacingToggled(IInspectable const&, RoutedEventArgs const&)
+    {
+        bool on = false;
+        try { on = SmoothPacingToggle().IsOn(); } catch (...) { return; }
+        if (on == m_smoothPacing) return;   // also swallows the load-time set
+
+        m_smoothPacing = on;
+        try {
+            ApplicationData::Current().LocalSettings().Values()
+                .Insert(L"smoothPacing", box_value(on));
+        } catch (...) {
+            // Costs the preference on the next launch, never this session.
+        }
+        if (m_renderer) m_renderer->SetSmoothPacing(on);
+        ShowToast(on ? L"SMOOTH   ::   frames are shown at the display refresh"
+                     : L"IMMEDIATE   ::   frames are shown as soon as they decode",
+                  L"IonAmber");
+    }
+
+    // ── About / Licenses ────────────────────────────────────────────────────
+    //
+    // The licence texts ship in the package (Assets\Licenses, see the
+    // vcxproj) and are read from there rather than compiled in, so what the
+    // screen shows is byte for byte what the package carries. FFmpeg is
+    // LGPL-2.1+ and dynamically linked; libopus is BSD-3 and statically linked.
+    namespace {
+        std::wstring ReadPackagedText(wchar_t const* name)
+        {
+            try {
+                const std::wstring path =
+                    std::wstring(Windows::ApplicationModel::Package::Current()
+                                     .InstalledLocation().Path().c_str()) +
+                    L"\\Assets\\Licenses\\" + name;
+                file_handle file{ CreateFile2(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                              OPEN_EXISTING, nullptr) };
+                if (!file) {
+                    return std::wstring(L"(") + name + L" is missing from the package)";
+                }
+                LARGE_INTEGER size{};
+                if (!GetFileSizeEx(file.get(), &size) || size.QuadPart > (1 << 20)) {
+                    return std::wstring(L"(") + name + L" could not be read)";
+                }
+                std::string bytes(static_cast<size_t>(size.QuadPart), '\0');
+                DWORD read = 0;
+                if (!bytes.empty() &&
+                    !ReadFile(file.get(), bytes.data(), static_cast<DWORD>(bytes.size()),
+                              &read, nullptr)) {
+                    return std::wstring(L"(") + name + L" could not be read)";
+                }
+                bytes.resize(read);
+                return std::wstring(to_hstring(bytes));
+            } catch (...) {
+                return std::wstring(L"(") + name + L" could not be read)";
+            }
+        }
+    }
+
+    void MainPage::ShowLicenses()
+    {
+        m_licensesOpen = true;
+        try {
+            const auto v = Windows::ApplicationModel::Package::Current().Id().Version();
+            AboutVersionText().Text(hstring(
+                L"Echo for Xbox " + std::to_wstring(v.Major) + L"." +
+                std::to_wstring(v.Minor) + L"." + std::to_wstring(v.Build) + L"." +
+                std::to_wstring(v.Revision) +
+                L"   ::   the Nova streaming client. Includes the third-party software below."));
+        } catch (...) {}
+        ShowLicenseText(L"FFmpeg-NOTICE.txt", L"FFmpeg-LGPL-2.1.txt");
+        if (m_settingsOpen) SettingsRoot().Visibility(Visibility::Collapsed);
+        LicensesRoot().Visibility(Visibility::Visible);
+        LicenseFfmpegButton().Focus(FocusState::Programmatic);
+    }
+
+    void MainPage::HideLicenses()
+    {
+        m_licensesOpen = false;
+        LicensesRoot().Visibility(Visibility::Collapsed);
+        LicensesText().Text(L"");   // ~30 KB of text has no reason to stay laid out
+        if (m_settingsOpen) {
+            SettingsRoot().Visibility(Visibility::Visible);
+            OpenLicensesButton().Focus(FocusState::Programmatic);
+        } else {
+            FocusHostList();
+        }
+    }
+
+    void MainPage::ShowLicenseText(wchar_t const* notice, wchar_t const* licence)
+    {
+        LicensesText().Text(hstring(ReadPackagedText(notice) + L"\n\n" +
+                                    ReadPackagedText(licence)));
+        LicensesScroller().ChangeView(nullptr, 0.0, nullptr, true);
+    }
+
+    void MainPage::OnLicensesClick(IInspectable const&, RoutedEventArgs const&)
+    {
+        ShowLicenses();
+    }
+
+    void MainPage::OnLicensesCloseClick(IInspectable const&, RoutedEventArgs const&)
+    {
+        HideLicenses();
+    }
+
+    void MainPage::OnLicenseFfmpegClick(IInspectable const&, RoutedEventArgs const&)
+    {
+        ShowLicenseText(L"FFmpeg-NOTICE.txt", L"FFmpeg-LGPL-2.1.txt");
+    }
+
+    void MainPage::OnLicenseOpusClick(IInspectable const&, RoutedEventArgs const&)
+    {
+        ShowLicenseText(L"Opus-NOTICE.txt", L"Opus-BSD.txt");
     }
 
     // ── The HDR10 preference ────────────────────────────────────────────────
@@ -2746,6 +2891,13 @@ namespace winrt::EchoXbox::implementation
                   (m_decoder->IsHardware() ? L"  [hardware]"
                                            : L"  [SOFTWARE - will not keep up]");
 
+        // A decoder whose picture is ready as soon as Submit returns wakes
+        // the present loop itself; anything else is polled every millisecond.
+        const bool signalled = m_decoder->OutputReadyAfterSubmit();
+        if (signalled) m_decoder->SetFrameSignal(m_renderer->FrameReadySignal());
+        report += signalled ? L"\npresent     woken by the decoder on each frame"
+                            : L"\npresent     polls the decoder every 1 ms";
+
         auto* decoder = m_decoder.get();
         auto* renderer = m_renderer.get();
         m_renderer->SetFrameSource(
@@ -2764,7 +2916,8 @@ namespace winrt::EchoXbox::implementation
                 // and the decoder is what knows which arrived.
                 renderer->SetFrameColor(decoder->LastFrameColor());
                 return true;
-            });
+            },
+            signalled);
 
         return report;
     }
@@ -3370,7 +3523,8 @@ namespace winrt::EchoXbox::implementation
             line += L"\nmemory    " + MemoryReport();
 
             line += L"\npresented " + std::to_wstring(m_renderer->PresentedFrames()) +
-                    L"   sync " + std::to_wstring(m_renderer->SyncInterval());
+                    L"   sync " + std::to_wstring(m_renderer->SyncInterval()) +
+                    (m_renderer->SmoothPacing() ? L" (smooth)" : L" (immediate)");
             if (const uint32_t hr = m_renderer->LastPresentError()) {
                 wchar_t code[32]{};
                 swprintf_s(code, L"  last error 0x%08X", hr);

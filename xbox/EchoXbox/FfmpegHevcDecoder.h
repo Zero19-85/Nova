@@ -74,6 +74,7 @@ public:
     uint32_t Height() const noexcept override { return m_height; }
     const wchar_t* Name() const noexcept override { return m_name.c_str(); }
     bool IsHardware() const noexcept override { return m_hardware; }
+    bool OutputReadyAfterSubmit() const noexcept override { return true; }
     uint64_t DecodedFrames() const noexcept override { return m_decoded; }
     uint64_t DroppedFrames() const noexcept override { return m_dropped; }
     // The sum, because one number is what the repair path acts on.

@@ -713,9 +713,18 @@ bool ConsoleOutputIsHdr(std::wstring& how) noexcept {
 
 VideoRenderer::~VideoRenderer() { Shutdown(); }
 
-void VideoRenderer::SetFrameSource(FrameSource source) noexcept {
-    std::lock_guard<std::mutex> guard(m_sourceLock);
-    m_frameSource = std::move(source);
+void VideoRenderer::SetFrameSource(FrameSource source, bool signalled) noexcept {
+    {
+        std::lock_guard<std::mutex> guard(m_sourceLock);
+        m_sourceSignalled.store(signalled && source != nullptr, std::memory_order_release);
+        m_frameSource = std::move(source);
+    }
+    // Wake a loop asleep on the old source, so it re-reads which wait to use.
+    m_frameSignal->Raise();
+}
+
+void VideoRenderer::SetSmoothPacing(bool on) noexcept {
+    m_smoothPacing.store(on, std::memory_order_relaxed);
 }
 
 void VideoRenderer::SetSourceSize(uint32_t width, uint32_t height) noexcept {
@@ -1467,6 +1476,7 @@ void VideoRenderer::Resize(uint32_t panelWidth, uint32_t panelHeight,
     m_pendingWidth  = width;
     m_pendingHeight = height;
     m_resizePending.store(true, std::memory_order_release);
+    m_frameSignal->Raise();   // a loop asleep in WaitForFrame picks it up now
 
     DXGI_MATRIX_3X2_F transform{};
     transform._11 = 1.0f / scaleX;
@@ -1494,6 +1504,28 @@ void VideoRenderer::IdleWait() noexcept {
         }
     }
     Sleep(1);   // the timer is unavailable; coarse, but never a hot spin
+}
+
+void VideoRenderer::WaitForFrame() noexcept {
+    // This replaced a 1 ms poll on the no-new-frame path. The poll woke the
+    // loop ~1000 times a second to ask the decoder for nothing, and a frame
+    // finishing just after a poll still waited for the next one. With the
+    // decoder raising m_frameSignal after each Submit, the loop sleeps until
+    // there is something to pull and wakes the instant there is.
+    //
+    // The cap is a safety net, not the pacing: every other reason to wake
+    // (Resize, ShowBackground, a new source, Shutdown) raises the same event.
+    constexpr DWORD kFrameWaitCapMs = 16;
+    if (!m_sourceSignalled.load(std::memory_order_acquire) || !m_frameSignal->event) {
+        IdleWait();
+        return;
+    }
+    // Raised before the event was reset by the pull below? Then don't sleep.
+    if (m_resizePending.load(std::memory_order_acquire) ||
+        m_showBackground.load(std::memory_order_acquire)) {
+        return;
+    }
+    WaitForSingleObjectEx(m_frameSignal->event.get(), kFrameWaitCapMs, FALSE);
 }
 
 void VideoRenderer::PresentLoop() noexcept {
@@ -1561,6 +1593,14 @@ void VideoRenderer::PresentLoop() noexcept {
         if (!m_backBufferView) { guard.unlock(); IdleWait(); continue; }
 
         // ── A decoded frame, if there is one ────────────────────────────────
+        //
+        // The signal is cleared BEFORE the pull, never after: a Submit that
+        // lands between the two re-raises it, so the WaitForFrame below
+        // returns at once and the next pass gets that picture. Clearing after
+        // the pull could swallow it for a whole wait cap.
+        if (m_sourceSignalled.load(std::memory_order_acquire) && m_frameSignal->event) {
+            ResetEvent(m_frameSignal->event.get());
+        }
         bool drew = false;
         {
             std::lock_guard<std::mutex> sourceGuard(m_sourceLock);
@@ -1603,7 +1643,7 @@ void VideoRenderer::PresentLoop() noexcept {
 
             if (!nothingToHold) {
                 guard.unlock();
-                IdleWait();
+                WaitForFrame();
                 continue;
             }
 
@@ -1660,7 +1700,13 @@ void VideoRenderer::PresentLoop() noexcept {
         // ALLOW_TEARING is only legal at SyncInterval 0, and only on a swap
         // chain created with the matching flag: passing it otherwise is an
         // invalid-call failure, not a silent ignore.
-        const UINT interval = m_syncInterval.load(std::memory_order_relaxed);
+        //
+        // Smooth pacing (Settings, off by default) presents at SyncInterval 1
+        // instead. With MaximumFrameLatency 1 the waitable at the top of the
+        // loop then opens once per refresh, so each refresh shows the newest
+        // picture decoded by then: Moonlight's display-locked mode, an even
+        // cadence for up to one refresh of extra latency.
+        const UINT interval = SyncInterval();
         const UINT flags =
             (m_tearingSupported && interval == 0) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
         const auto presentStart = std::chrono::steady_clock::now();
@@ -1715,10 +1761,12 @@ void VideoRenderer::ShowBackground() noexcept {
     // stays on the TV under the host picker, which reads as a frozen stream
     // rather than a finished one.
     m_showBackground.store(true, std::memory_order_release);
+    m_frameSignal->Raise();
 }
 
 void VideoRenderer::Shutdown() noexcept {
     m_running.store(false, std::memory_order_release);
+    m_frameSignal->Raise();   // out of WaitForFrame now, not at its cap
     if (m_presentThread.joinable()) m_presentThread.join();
 
     {

@@ -256,6 +256,22 @@
     <None Include="Assets\Shader\echo_video_pixel.cso">
       <DeploymentContent>true</DeploymentContent>
     </None>
+    <!-- Third-party licence texts, read at runtime by the Licenses screen
+         (MainPage::ShowLicenses) and shipped so the package carries them
+         whether or not anyone opens it. FFmpeg is LGPL-2.1+, dynamically
+         linked; libopus is BSD-3, statically linked. -->
+    <None Include="Assets\Licenses\FFmpeg-NOTICE.txt">
+      <DeploymentContent>true</DeploymentContent>
+    </None>
+    <None Include="Assets\Licenses\FFmpeg-LGPL-2.1.txt">
+      <DeploymentContent>true</DeploymentContent>
+    </None>
+    <None Include="Assets\Licenses\Opus-NOTICE.txt">
+      <DeploymentContent>true</DeploymentContent>
+    </None>
+    <None Include="Assets\Licenses\Opus-BSD.txt">
+      <DeploymentContent>true</DeploymentContent>
+    </None>
     <Image Include="Assets\SplashScreen.png" />
     <Image Include="Assets\Square150x150Logo.png" />
     <Image Include="Assets\Square44x44Logo.png" />

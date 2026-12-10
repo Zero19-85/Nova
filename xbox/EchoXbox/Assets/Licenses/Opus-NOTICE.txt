@@ -1,0 +1,10 @@
+Opus
+====
+
+Echo for Xbox encodes the headset microphone with libopus 1.5.2
+(https://opus-codec.org, git tag v1.5.2), statically linked into the app and
+unmodified. libopus is distributed under the three-clause BSD licence below,
+together with the royalty-free patent licences it references.
+
+Game audio from the PC is decoded by FFmpeg's own Opus decoder, which is
+covered by the FFmpeg notice, not by this one.

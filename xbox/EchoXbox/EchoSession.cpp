@@ -461,6 +461,9 @@ void EchoSession::FeedFrames(VideoDecoder* decoder) noexcept {
         }
         discontinuity = false;
         m_framesFed.fetch_add(1, std::memory_order_relaxed);
+        // Wake the present loop: the picture is decoded (see
+        // VideoDecoder::OutputReadyAfterSubmit). A no-op unless installed.
+        if (decoder) decoder->NotifySubmitted();
 
         // ── A decode error has to reach the host, or it is permanent ────────
         //
