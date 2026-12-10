@@ -39,6 +39,15 @@ members = ["nova-core", "nova-server", "echo-client", "echo-android", "echo-xbox
 default-members = ["nova-core", "nova-server", "echo-client", "nova-relay"]
 resolver = "2"
 
+# One version for everything the Nova installer ships. nova-server and
+# nova-relay inherit it, and build-support/version_rc.rs stamps it into the
+# Windows version resource of nova-server.exe, nova_shim.dll and
+# nova-relay.exe, so all three always report the same FileVersion and
+# ProductVersion (a SignPath requirement). Keep Nova.iss's MyAppFileVersion
+# equal to it.
+[workspace.package]
+version = "0.1.0"
+
 # Single source of version truth for anything more than one member uses, so a
 # crate can never end up compiled twice at two versions in one binary.
 [workspace.dependencies]

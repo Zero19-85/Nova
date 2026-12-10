@@ -1,7 +1,8 @@
 [package]
 name = "nova-server"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
+license = "MIT OR Apache-2.0"
 
 # Thin entry point — wires up the lib's run(). Declared explicitly with
 # test = false so `cargo test` doesn't build/run a (test-less) harness for

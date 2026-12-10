@@ -1,5 +1,9 @@
 use std::path::{Path, PathBuf};
 
+// Windows version resources (ProductName "Nova", FileVersion/ProductVersion =
+// the workspace version), shared with nova-relay/build.rs.
+include!("../build-support/version_rc.rs");
+
 fn main() {
     let out_dir      = std::env::var("OUT_DIR").unwrap();
     let out_path     = PathBuf::from(&out_dir);
@@ -52,12 +56,11 @@ fn main() {
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoder.h");
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderD3D11.h");
     println!("cargo:rerun-if-changed=shim/include/nvEncodeAPI.h");
+    println!("cargo:rerun-if-changed=../build-support/version_rc.rs");
 
     // ── UAC manifest + app icon (nova-server binary only) ────────────────────
     if std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() == "msvc" {
         let manifest_path = format!("{manifest_dir}/nova-server.manifest").replace('\\', "/");
-        let rc_path  = out_path.join("nova-server.rc");
-        let res_path = out_path.join("nova-server.res");
 
         let ico_path  = format!("{manifest_dir}/assets/Nova.ico").replace('\\', "/");
         let icon_line = if Path::new(&format!("{manifest_dir}/assets/Nova.ico")).exists() {
@@ -65,21 +68,22 @@ fn main() {
         } else {
             String::new()
         };
-        std::fs::write(&rc_path, format!("1 24 \"{manifest_path}\"\n{icon_line}"))
-            .expect("failed to write nova-server.rc");
         println!("cargo:rerun-if-changed=assets/Nova.ico");
 
-        let rc_exe = cc::windows_registry::find_tool(&target, "rc.exe")
-            .map(|t| t.path().to_path_buf())
-            .unwrap_or_else(|| find_rc_exe_fallback());
-
-        let status = std::process::Command::new(&rc_exe)
-            .arg("/nologo")
-            .arg("/fo").arg(&res_path)
-            .arg(&rc_path)
-            .status()
-            .expect("failed to run rc.exe");
-        assert!(status.success(), "rc.exe failed to compile UAC manifest resource");
+        // UAC manifest + icon + version information, in one resource file.
+        let res_path = compile_version_resource(
+            &target,
+            &out_path,
+            "nova-server",
+            &format!("1 24 \"{manifest_path}\"\n{icon_line}"),
+            &VersionInfo {
+                file_description: "Nova game-streaming host",
+                internal_name: "nova-server",
+                original_filename: "nova-server.exe",
+                is_dll: false,
+            },
+            env!("CARGO_PKG_VERSION"),
+        );
 
         println!("cargo:rustc-link-arg-bin=nova-server={}", res_path.display());
         println!("cargo:rerun-if-changed=nova-server.manifest");
@@ -145,6 +149,23 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
         objs.push(obj);
     }
 
+    // Version information (ProductName "Nova", the workspace version) — a
+    // compiled resource, not a library, so it adds nothing to the NVENC link
+    // surface (developer rule #1).
+    let shim_res = compile_version_resource(
+        target,
+        out_dir,
+        "nova_shim",
+        "",
+        &VersionInfo {
+            file_description: "Nova capture, NVENC encode and audio shim",
+            internal_name: "nova_shim",
+            original_filename: "nova_shim.dll",
+            is_dll: true,
+        },
+        env!("CARGO_PKG_VERSION"),
+    );
+
     // ── Step 2: link .objs → nova_shim.dll  +  nova_shim.lib (import lib) ───
     let dll_in_out = out_dir.join("nova_shim.dll");
     let implib     = out_dir.join("nova_shim.lib");
@@ -172,6 +193,7 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
     for obj in &objs {
         cmd.arg(obj);
     }
+    cmd.arg(&shim_res);
 
     println!("cargo:warning=Linking nova_shim.dll");
     let status = cmd.status()
@@ -186,19 +208,4 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
         .unwrap_or_else(|e| panic!("Failed to copy nova_shim.dll → {dll_dest:?}: {e}"));
 
     println!("cargo:warning=nova_shim.dll deployed to {:?}", dll_dest);
-}
-
-// ── Fallback: locate rc.exe under the Windows Kits install ───────────────────
-fn find_rc_exe_fallback() -> PathBuf {
-    let base = Path::new("C:/Program Files (x86)/Windows Kits/10/bin");
-    let mut versions: Vec<_> = std::fs::read_dir(base)
-        .expect("Windows Kits 10/bin not found — is the Windows SDK installed?")
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
-    versions.sort();
-    versions
-        .last()
-        .expect("No Windows Kits 10 versions found")
-        .join("x64/rc.exe")
 }

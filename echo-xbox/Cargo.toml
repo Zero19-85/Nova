@@ -2,6 +2,7 @@
 name = "echo-xbox"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Flat C ABI exposing the Echo client to a UWP (Xbox) app"
 
 # `cdylib` is what the UWP app links against: `echo_xbox.dll` ships inside the

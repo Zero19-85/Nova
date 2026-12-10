@@ -50,7 +50,7 @@ pub struct ClientInfo {
     /// Set once `VirtualDisplay::activate_for_stream` has run for this
     /// launch/resume cycle — lets the capture loop pre-activate during the
     /// /launch -> RTSP PLAY gap (see lib.rs) without redoing the slow
-    /// devcon/CCD work again when the control stream actually connects.
+    /// SetupAPI/CCD work again when the control stream actually connects.
     /// Reset to `false` on every /launch and /resume.
     pub activated: bool,
     /// Video format bitmask from /launch `videoFormat` param

@@ -202,6 +202,70 @@ fn main() {
             }
         }
 
+        // Virtual display driver install/removal, run by the installer and
+        // uninstaller. Native SetupAPI in-process (virtual_display.rs), which
+        // is why the installer no longer ships Microsoft's devcon.exe.
+        Some("--install-vdd") => {
+            nova_server::debug::init_debug_logger();
+            println!("=== Nova Virtual Display Driver Install ===");
+            match nova_server::install_vdd_driver() {
+                Ok(reboot) => {
+                    println!("✅ Virtual Display Driver installed (Root\\MttVDD){}",
+                        if reboot { " — Windows asks for a restart to finish" } else { "" });
+                    nova_server::debug::exit(0);
+                }
+                Err(e) => {
+                    println!("❌ Virtual Display Driver install failed: {e}");
+                    nova_server::debug::exit(1);
+                }
+            }
+        }
+
+        // `--configure-network --upnp=on|off --wake-on-lan=on|off`: the
+        // installer's opt-out checkboxes, written to nova.toml before the
+        // service first starts. A flag left out counts as "on", the default.
+        Some("--configure-network") => {
+            nova_server::debug::init_debug_logger();
+            println!("=== Nova Network Choices ===");
+            let choice = |flag: &str| -> Result<bool, String> {
+                match args.iter().find_map(|a| a.strip_prefix(flag)) {
+                    None | Some("on") => Ok(true),
+                    Some("off") => Ok(false),
+                    Some(other) => Err(format!("{flag}{other}: expected on or off")),
+                }
+            };
+            let result = choice("--upnp=").and_then(|upnp| {
+                choice("--wake-on-lan=").and_then(|wake| {
+                    nova_server::configure_network(upnp, wake).map(|path| (upnp, wake, path))
+                })
+            });
+            match result {
+                Ok((upnp, wake, path)) => {
+                    println!("✅ {}: upnp = {upnp}, wake_on_lan = {wake}", path.display());
+                    nova_server::debug::exit(0);
+                }
+                Err(e) => {
+                    println!("❌ Could not record network choices: {e}");
+                    nova_server::debug::exit(1);
+                }
+            }
+        }
+
+        Some("--uninstall-vdd") => {
+            nova_server::debug::init_debug_logger();
+            println!("=== Nova Virtual Display Driver Removal ===");
+            match nova_server::uninstall_vdd_driver() {
+                Ok(n) => {
+                    println!("✅ Removed {n} Root\\MttVDD device(s)");
+                    nova_server::debug::exit(0);
+                }
+                Err(e) => {
+                    println!("❌ Virtual Display Driver removal failed: {e}");
+                    nova_server::debug::exit(1);
+                }
+            }
+        }
+
         Some("--uninstall-service") => {
             nova_server::debug::init_debug_logger();
             println!("=== Nova Service Uninstall ===");

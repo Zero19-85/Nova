@@ -11,9 +11,9 @@
 //!         a ROOT-enumerated software device, hardware id `Root\MttVDD`
 //!         (see [Standard.NTamd64] section of the .inf).
 //!       - SignedDrivers\x86\VDD\MttVDD.dll  — the IddCx driver binary
-//!       - Dependencies\devcon.exe           — Microsoft's device console
-//!         tool; the supported way to create/enable/disable a ROOT-enumerated
-//!         devnode from an .inf (SetupAPI's `DiInstallDevice` equivalent).
+//!       - The ROOT-enumerated devnode is created from the .inf by Nova
+//!         itself (`nova-server.exe --install-vdd`, native SetupAPI — see
+//!         [`VirtualDisplay::install_driver`]); no devcon.exe is shipped.
 //!       - Dependencies\vdd_settings.xml     — declares the resolution /
 //!         refresh-rate table the driver advertises to Windows.
 //!
@@ -114,7 +114,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use windows::core::{HRESULT, PCWSTR};
+use windows::core::{GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, HWND, LUID, POINTL};
 use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
 #[cfg(test)]
@@ -144,10 +144,13 @@ use windows::Win32::Devices::Display::{
 const SDC_FORCE_MODE_ENUMERATION: SET_DISPLAY_CONFIG_FLAGS = SET_DISPLAY_CONFIG_FLAGS(0x0000_1000);
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_Status, CM_DEVNODE_STATUS_FLAGS, CM_PROB, CM_PROB_DISABLED, CR_SUCCESS,
-    SetupDiCallClassInstaller, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
-    SetupDiGetClassDevsW, SetupDiGetDeviceRegistryPropertyW, SetupDiSetClassInstallParamsW,
-    SetupDiSetDeviceRegistryPropertyW,
-    DICS_DISABLE, DICS_ENABLE, DICS_FLAG_GLOBAL, DIF_PROPERTYCHANGE, DIF_REMOVE, DIGCF_PRESENT,
+    SetupDiCallClassInstaller, SetupDiCreateDeviceInfoList, SetupDiCreateDeviceInfoW,
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+    SetupDiGetDeviceRegistryPropertyW, SetupDiGetINFClassW, SetupDiSetClassInstallParamsW,
+    SetupDiSetDeviceRegistryPropertyW, UpdateDriverForPlugAndPlayDevicesW,
+    DICD_GENERATE_ID, DICS_DISABLE, DICS_ENABLE, DICS_FLAG_GLOBAL, DIF_PROPERTYCHANGE,
+    DIF_REGISTERDEVICE, DIF_REMOVE, DIGCF_ALLCLASSES, DIGCF_PRESENT, INSTALLFLAG_FORCE,
+    MAX_CLASS_NAME_LEN,
     DI_REMOVEDEVICE_GLOBAL, GUID_DEVCLASS_DISPLAY, GUID_DEVCLASS_MONITOR, HDEVINFO,
     SP_CLASSINSTALL_HEADER, SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS, SP_REMOVEDEVICE_PARAMS,
     SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID,
@@ -326,6 +329,11 @@ const DISPLAY_BASELINE_PATH: &str = "nova_display_baseline.txt";
 static PHYSICAL_BASELINE: std::sync::Mutex<Vec<PhysicalMode>> =
     std::sync::Mutex::new(Vec::new());
 
+/// A NUL-terminated UTF-16 copy of `s`, for `PCWSTR` arguments.
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 /// Next to the exe, never CWD-relative — the SCM sets CWD to System32, exactly
 /// as [`crate::pairing`]'s store explains.
 fn display_baseline_file() -> PathBuf {
@@ -493,7 +501,7 @@ pub struct DisplayInfo {
 /// Nova process. One instance, created at startup, reused across
 /// connect/disconnect cycles.
 pub struct VirtualDisplay {
-    /// Where Nova caches the downloaded driver package + `devcon.exe`, e.g.
+    /// Where Nova keeps the driver package (`MttVDD.inf` + `vdd_settings.xml`), e.g.
     /// `<exe_dir>\VirtualDisplayDriver\`. Mirrors
     /// `app_launcher::retroarch_dir()`'s pattern.
     install_dir: PathBuf,
@@ -688,7 +696,7 @@ impl VirtualDisplay {
     /// One-shot environment dump for VDD mount failures. Printed whenever the
     /// virtual display cannot be enabled/found so the installed `nova.log`
     /// shows exactly WHICH prerequisite is missing (devnode absent because the
-    /// installer's devcon step failed, driver package files missing next to
+    /// installer's `--install-vdd` step failed, driver package files missing next to
     /// the exe, VDDPATH registry unset, unelevated token, …) instead of a
     /// single silent one-liner.
     pub fn log_vdd_diagnostics(&self) {
@@ -702,11 +710,6 @@ impl VirtualDisplay {
         println!("   install_dir     : {}{}", self.install_dir.display(),
             if self.install_dir.is_dir() { "" } else { "  ❌ DIRECTORY MISSING" });
 
-        let devcon = Self::find_file(&self.install_dir, "devcon.exe", 6);
-        match &devcon {
-            Some(p) => println!("   devcon.exe      : ✅ {}", p.display()),
-            None => println!("   devcon.exe      : ❌ not found under install_dir (driver package not deployed?)"),
-        }
         let inf = Self::find_file_where(&self.install_dir, VDD_INF_NAME, 6, &Self::inf_matches_host_arch);
         match &inf {
             Some(p) => println!("   MttVDD.inf      : ✅ {} (host arch)", p.display()),
@@ -739,7 +742,7 @@ impl VirtualDisplay {
                 }
             },
             None => println!("   Root\\MttVDD     : ❌ DEVNODE NOT PRESENT — the driver was never installed on \
-                this machine. The Inno installer's 'devcon install' [Run] step failed or was skipped \
+                this machine. The Inno installer's '--install-vdd' [Run] step failed or was skipped \
                 (check %TEMP%\\Setup Log*.txt on this machine), and Nova's own bootstrap could not repair it."),
         }
         println!("🔎 ───────────────────────────────────────────────────────");
@@ -754,11 +757,11 @@ impl VirtualDisplay {
     /// Steps:
     ///   1. `is_installed()` — early return if already present.
     ///   2. [`download_release_package`] if `install_dir` doesn't already
-    ///      contain `MttVDD.inf` + `devcon.exe` (cache across runs — don't
-    ///      re-download every launch).
-    ///   3. [`run_elevated_devcon`]`(&["install", "<path to MttVDD.inf>",
-    ///      VDD_HARDWARE_ID])` — this is the one step that needs admin, and
-    ///      pops exactly one UAC prompt.
+    ///      contain `MttVDD.inf` (cache across runs — don't re-download every
+    ///      launch).
+    ///   3. [`install_driver`] in-process when elevated, otherwise
+    ///      `nova-server.exe --install-vdd` via [`run_elevated_self`] — the
+    ///      one step that needs admin, and at most one UAC prompt.
     ///   4. Re-check `is_installed()` and surface a clear error if the
     ///      elevated step was cancelled/failed (e.g. user clicked "No" on
     ///      UAC) — the caller (App 5 launch handler) should report this back
@@ -800,20 +803,18 @@ impl VirtualDisplay {
             )
         })?;
 
-        let devcon_path = Self::find_file(&self.install_dir, "devcon.exe", 6).ok_or_else(|| {
-            format!(
-                "devcon.exe not found under {} after extraction — check the release package layout",
-                self.install_dir.display()
-            )
-        })?;
-
-        self.run_elevated_devcon(&devcon_path, &["install", &inf_path.to_string_lossy(), VDD_HARDWARE_ID])?;
+        if unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool() {
+            Self::install_driver(&inf_path)?;
+        } else {
+            // `--install-vdd` finds the same INF: it searches this install_dir.
+            self.run_elevated_self(&["--install-vdd"])?;
+        }
 
         if self.is_installed() {
             println!("✅ Virtual Display Driver installed (Root\\MttVDD)");
             Ok(())
         } else {
-            Err("devcon install completed but Root\\MttVDD still isn't present — the UAC prompt may have been declined".to_string())
+            Err("driver install completed but Root\\MttVDD still isn't present — the UAC prompt may have been declined".to_string())
         }
     }
 
@@ -824,8 +825,9 @@ impl VirtualDisplay {
     ///     -OutFile <install_dir>\vdd.zip`
     ///   - extract via `tar -xf` (bsdtar handles .zip too, no 7z needed)
     ///   - leaves `install_dir\SignedDrivers\...\MttVDD.inf` and
-    ///     `install_dir\Dependencies\devcon.exe` + `vdd_settings.xml` in
-    ///     place for [`ensure_installed`] to find via [`find_file`].
+    ///     `install_dir\Dependencies\vdd_settings.xml` in place for
+    ///     [`ensure_installed`] to find via [`find_file_where`]. (The upstream zip
+    ///     also carries a devcon.exe; Nova never runs it.)
     fn download_release_package(&self) -> Result<(), String> {
         std::fs::create_dir_all(&self.install_dir)
             .map_err(|e| format!("failed to create {}: {e}", self.install_dir.display()))?;
@@ -868,15 +870,9 @@ impl VirtualDisplay {
     }
 
     /// Searches `dir` (up to `max_depth` levels deep) for a file named
-    /// `name` (case-insensitive), returning its path if found. Mirrors
-    /// `app_launcher::find_retroarch_exe` — the release zip's internal
-    /// folder layout isn't assumed.
-    fn find_file(dir: &Path, name: &str, max_depth: u32) -> Option<PathBuf> {
-        Self::find_file_where(dir, name, max_depth, &|_| true)
-    }
-
-    /// Like [`find_file`], but a candidate is only accepted if `accept`
-    /// returns `true` for its path — the search continues past
+    /// `name` (case-insensitive) that `accept` approves, returning its path if
+    /// found. Mirrors `app_launcher::find_retroarch_exe` — the release zip's
+    /// internal folder layout isn't assumed. The search continues past
     /// name-matching-but-rejected candidates (e.g. an `MttVDD.inf` for the
     /// wrong CPU architecture) instead of stopping at the first one.
     fn find_file_where(dir: &Path, name: &str, max_depth: u32, accept: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
@@ -904,8 +900,8 @@ impl VirtualDisplay {
     /// CPU architecture this binary was built for? Release packages (like
     /// the local `C:\VDD.Control.25.7.23` reference) ship one `MttVDD.inf`
     /// per architecture (`x86\VDD\MttVDD.inf` → `NTamd64`, `ARM64\VDD\MttVDD.inf`
-    /// → `NTARM64`) — installing the wrong one fails devcon with exit code 2
-    /// before any UAC prompt is meaningful.
+    /// → `NTARM64`) — the wrong one fails to install (no matching
+    /// `[Standard.NT<arch>]` section) before any UAC prompt is meaningful.
     ///
     /// INF files here are UTF-16LE; this checks for the tag's bytes in both
     /// UTF-16LE and plain ASCII form so it works regardless of encoding.
@@ -930,17 +926,18 @@ impl VirtualDisplay {
             && haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
     }
 
-    /// Runs `devcon_path` with `args`, elevated via a single UAC prompt.
+    /// Re-runs this executable with `args`, elevated via a single UAC prompt.
     ///
     /// `Start-Process -Verb RunAs -Wait -PassThru` so (a) Nova doesn't
-    /// proceed until the install/enable/disable has actually completed, and
-    /// (b) `devcon`'s own exit code is propagated as the launched
-    /// powershell's exit code — a UAC decline surfaces as a terminating
-    /// error (non-zero exit) just the same as a devcon failure.
+    /// proceed until the elevated child has actually finished, and (b) the
+    /// child's exit code is propagated as the launched powershell's exit
+    /// code — a UAC decline surfaces as a non-zero exit just the same as a
+    /// failed install.
     ///
-    /// Used by [`ensure_installed`] and [`set_enabled`] — all
-    /// device-tree mutations require admin.
-    fn run_elevated_devcon(&self, devcon_path: &Path, args: &[&str]) -> Result<(), String> {
+    /// Used by [`ensure_installed`] when Nova itself is not elevated; every
+    /// device-tree mutation requires admin.
+    fn run_elevated_self(&self, args: &[&str]) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe(): {e}"))?;
         let arg_list = args
             .iter()
             .map(|a| format!("'{}'", a.replace('\'', "''")))
@@ -948,21 +945,201 @@ impl VirtualDisplay {
             .join(",");
 
         let ps = format!(
-            "$p = Start-Process -FilePath '{devcon}' -ArgumentList {args} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-            devcon = devcon_path.display(),
+            "$p = Start-Process -FilePath '{exe}' -ArgumentList {args} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+            exe = exe.display().to_string().replace('\'', "''"),
             args = arg_list,
         );
 
-        println!("🔐 Requesting elevation: devcon {}", args.join(" "));
+        println!("🔐 Requesting elevation: nova-server {}", args.join(" "));
         let status = Command::new("powershell")
             .args(["-NoProfile", "-Command", &ps])
             .status()
-            .map_err(|e| format!("failed to spawn powershell for elevated devcon: {e}"))?;
+            .map_err(|e| format!("failed to spawn powershell for elevation: {e}"))?;
 
         if status.success() {
             Ok(())
         } else {
-            Err(format!("elevated `devcon {}` failed or was cancelled (exit {:?})", args.join(" "), status.code()))
+            Err(format!("elevated `nova-server {}` failed or was cancelled (exit {:?})", args.join(" "), status.code()))
+        }
+    }
+
+    // -------------------------------------------------------------
+    // Driver install / removal — native SetupAPI (no devcon.exe)
+    // -------------------------------------------------------------
+    //
+    // `devcon.exe` is Microsoft's tool, not ours to redistribute, so Nova does
+    // the two things the installer needed from it itself, with the same
+    // SetupAPI calls devcon makes internally. `pnputil` is not a substitute:
+    // it stages and binds a driver, but cannot CREATE a root-enumerated device
+    // on Windows 10, and `Root\MttVDD` has no hardware to bind to otherwise.
+
+    /// The host-architecture `MttVDD.inf` in the driver package beside the
+    /// exe (`<exe_dir>\VirtualDisplayDriver\…`), if one is there.
+    pub fn bundled_inf(&self) -> Option<PathBuf> {
+        Self::find_file_where(&self.install_dir, VDD_INF_NAME, 6, &Self::inf_matches_host_arch)
+    }
+
+    /// Installs or updates the virtual display driver from `inf_path` — what
+    /// `devcon install <inf> Root\MttVDD` did. Returns whether Windows asked
+    /// for a restart.
+    ///
+    /// 1. If no `Root\MttVDD` device exists, create one: a root-enumerated
+    ///    devnode of the INF's class carrying that hardware ID
+    ///    (`DIF_REGISTERDEVICE`).
+    /// 2. `UpdateDriverForPlugAndPlayDevicesW` stages the INF in the driver
+    ///    store and binds it to every device with the hardware ID.
+    ///
+    /// Unlike devcon, step 1 is skipped when the device already exists, so a
+    /// reinstall or upgrade updates the one virtual display instead of adding
+    /// a second. If step 2 fails, a device created by step 1 is removed again,
+    /// so a failed install leaves nothing half-installed behind.
+    pub fn install_driver(inf_path: &Path) -> Result<bool, String> {
+        let inf_abs = if inf_path.is_absolute() {
+            inf_path.to_path_buf()
+        } else {
+            std::env::current_dir().map_err(|e| format!("current_dir(): {e}"))?.join(inf_path)
+        };
+        if !inf_abs.is_file() {
+            return Err(format!("{} does not exist", inf_abs.display()));
+        }
+        let inf_w = wide(&inf_abs.to_string_lossy());
+        let hwid_w = wide(VDD_HARDWARE_ID);
+
+        let mut existing = 0u32;
+        Self::for_each_vdd_device(|_, _| existing += 1)?;
+        let created = existing == 0;
+        if created {
+            Self::create_root_devnode(&inf_w)?;
+            println!("   created the {VDD_HARDWARE_ID} device");
+        } else {
+            println!("   {VDD_HARDWARE_ID} device already exists ({existing}) — updating its driver");
+        }
+
+        let mut reboot = windows::Win32::Foundation::BOOL(0);
+        let result = unsafe {
+            UpdateDriverForPlugAndPlayDevicesW(
+                None,
+                PCWSTR(hwid_w.as_ptr()),
+                PCWSTR(inf_w.as_ptr()),
+                INSTALLFLAG_FORCE,
+                Some(&mut reboot),
+            )
+        };
+        if let Err(e) = result {
+            if created {
+                let _ = Self::remove_driver_devices();
+            }
+            return Err(format!("UpdateDriverForPlugAndPlayDevices({}): {e}", inf_abs.display()));
+        }
+        Ok(reboot.as_bool())
+    }
+
+    /// Creates the root-enumerated `Root\MttVDD` devnode, of the class the
+    /// INF declares (Display), with no driver bound yet.
+    fn create_root_devnode(inf_w: &[u16]) -> Result<(), String> {
+        unsafe {
+            let mut class_guid = GUID::zeroed();
+            let mut class_name = [0u16; MAX_CLASS_NAME_LEN as usize];
+            SetupDiGetINFClassW(PCWSTR(inf_w.as_ptr()), &mut class_guid, &mut class_name, None)
+                .map_err(|e| format!("SetupDiGetINFClass: {e}"))?;
+
+            let hdevinfo = SetupDiCreateDeviceInfoList(Some(&class_guid), None)
+                .map_err(|e| format!("SetupDiCreateDeviceInfoList: {e}"))?;
+            let mut devinfo_data = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            // SPDRP_HARDWAREID is a REG_MULTI_SZ: the ID, then an empty string.
+            let hwid_multi_sz: Vec<u8> = VDD_HARDWARE_ID
+                .encode_utf16()
+                .chain([0u16, 0u16])
+                .flat_map(|c| c.to_le_bytes())
+                .collect();
+
+            let result = SetupDiCreateDeviceInfoW(
+                hdevinfo,
+                PCWSTR(class_name.as_ptr()),
+                &class_guid,
+                PCWSTR::null(),
+                None,
+                DICD_GENERATE_ID,
+                Some(&mut devinfo_data),
+            )
+            .and_then(|()| SetupDiSetDeviceRegistryPropertyW(hdevinfo, &mut devinfo_data, SPDRP_HARDWAREID, Some(&hwid_multi_sz)))
+            .and_then(|()| SetupDiCallClassInstaller(DIF_REGISTERDEVICE, hdevinfo, Some(&devinfo_data)));
+
+            // An element that never reached DIF_REGISTERDEVICE is discarded
+            // with the list, so a failure above leaves no device behind.
+            let _ = SetupDiDestroyDeviceInfoList(hdevinfo);
+            result.map_err(|e| format!("creating the {VDD_HARDWARE_ID} device: {e}"))
+        }
+    }
+
+    /// Removes every `Root\MttVDD` device, present or not — what
+    /// `devcon remove Root\MttVDD` did. The driver package stays in the driver
+    /// store, exactly as it did with devcon. Returns how many were removed.
+    pub fn remove_driver_devices() -> Result<u32, String> {
+        let mut removed = 0u32;
+        let mut failures = Vec::new();
+        Self::for_each_vdd_device(|hdevinfo, devinfo_data| match Self::dif_remove(hdevinfo, devinfo_data) {
+            Ok(()) => removed += 1,
+            Err(e) => failures.push(e.to_string()),
+        })?;
+        if failures.is_empty() {
+            Ok(removed)
+        } else {
+            Err(format!("removed {removed}, failed to remove {}: {}", failures.len(), failures.join("; ")))
+        }
+    }
+
+    /// Calls `f` for every device of any class, present or not, whose
+    /// hardware ID is [`VDD_HARDWARE_ID`].
+    fn for_each_vdd_device(mut f: impl FnMut(HDEVINFO, &SP_DEVINFO_DATA)) -> Result<(), String> {
+        unsafe {
+            // DIGCF_ALLCLASSES without DIGCF_PRESENT: also finds a devnode
+            // whose driver failed to start, which removal must not miss.
+            let hdevinfo = SetupDiGetClassDevsW(None, PCWSTR::null(), None, DIGCF_ALLCLASSES)
+                .map_err(|e| format!("SetupDiGetClassDevs(all classes): {e}"))?;
+            let mut index = 0u32;
+            loop {
+                let mut devinfo_data = SP_DEVINFO_DATA {
+                    cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                    ..Default::default()
+                };
+                if SetupDiEnumDeviceInfo(hdevinfo, index, &mut devinfo_data).is_err() {
+                    break; // ERROR_NO_MORE_ITEMS
+                }
+                index += 1;
+                let mut buf = [0u8; 1024];
+                if SetupDiGetDeviceRegistryPropertyW(hdevinfo, &devinfo_data, SPDRP_HARDWAREID, None, Some(&mut buf), None).is_ok()
+                    && Self::multi_sz_contains(&buf, VDD_HARDWARE_ID)
+                {
+                    f(hdevinfo, &devinfo_data);
+                }
+            }
+            let _ = SetupDiDestroyDeviceInfoList(hdevinfo);
+            Ok(())
+        }
+    }
+
+    /// `DIF_REMOVE` with global scope: removes the devnode from the system.
+    fn dif_remove(hdevinfo: HDEVINFO, devinfo_data: &SP_DEVINFO_DATA) -> windows::core::Result<()> {
+        let mut params = SP_REMOVEDEVICE_PARAMS {
+            ClassInstallHeader: SP_CLASSINSTALL_HEADER {
+                cbSize: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
+                InstallFunction: DIF_REMOVE,
+            },
+            Scope: DI_REMOVEDEVICE_GLOBAL,
+            HwProfile: 0,
+        };
+        unsafe {
+            SetupDiSetClassInstallParamsW(
+                hdevinfo,
+                Some(devinfo_data),
+                Some(&mut params.ClassInstallHeader as *mut SP_CLASSINSTALL_HEADER as *const SP_CLASSINSTALL_HEADER),
+                std::mem::size_of::<SP_REMOVEDEVICE_PARAMS>() as u32,
+            )
+            .and_then(|()| SetupDiCallClassInstaller(DIF_REMOVE, hdevinfo, Some(devinfo_data)))
         }
     }
 
@@ -1093,7 +1270,7 @@ impl VirtualDisplay {
     ///
     /// **Fallback path**: on `ERROR_ACCESS_DENIED`, same dual-layer pattern as
     /// [`set_enabled`] — shell out to an elevated `reg.exe add` via
-    /// [`run_elevated_devcon`]'s `Start-Process -Verb RunAs` idiom (single UAC
+    /// [`run_elevated_self`]'s `Start-Process -Verb RunAs` idiom (single UAC
     /// prompt).
     fn ensure_vddpath_registry(&self, dir: &Path) -> Result<(), String> {
         let dir_str = dir.to_string_lossy().to_string();
@@ -1154,7 +1331,7 @@ impl VirtualDisplay {
     /// Elevated fallback for [`ensure_vddpath_registry`]: `reg.exe add
     /// HKLM\<VDD_REGISTRY_KEY> /v VDDPATH /t REG_SZ /d <dir> /f`, via the same
     /// `Start-Process -Verb RunAs -Wait -PassThru` idiom as
-    /// [`run_elevated_devcon`] (single UAC prompt, real exit code
+    /// [`run_elevated_self`] (single UAC prompt, real exit code
     /// propagated).
     fn run_elevated_reg_set_vddpath(&self, dir: &str) -> Result<(), String> {
         let args = [
@@ -1445,23 +1622,7 @@ impl VirtualDisplay {
                     continue;
                 }
 
-                let mut params = SP_REMOVEDEVICE_PARAMS {
-                    ClassInstallHeader: SP_CLASSINSTALL_HEADER {
-                        cbSize: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
-                        InstallFunction: DIF_REMOVE,
-                    },
-                    Scope: DI_REMOVEDEVICE_GLOBAL,
-                    HwProfile: 0,
-                };
-                let result = SetupDiSetClassInstallParamsW(
-                    hdevinfo,
-                    Some(&devinfo_data),
-                    Some(&mut params.ClassInstallHeader as *mut SP_CLASSINSTALL_HEADER as *const SP_CLASSINSTALL_HEADER),
-                    std::mem::size_of::<SP_REMOVEDEVICE_PARAMS>() as u32,
-                )
-                .and_then(|()| SetupDiCallClassInstaller(DIF_REMOVE, hdevinfo, Some(&devinfo_data)));
-
-                match result {
+                match Self::dif_remove(hdevinfo, &devinfo_data) {
                     Ok(()) => removed += 1,
                     Err(e) => println!("⚠️  Could not remove phantom VDD monitor devnode: {e}"),
                 }
@@ -1845,7 +2006,7 @@ impl VirtualDisplay {
             return;
         };
         // Preferred path: deactivate VDD AND restore physical primary position
-        // in a single SetDisplayConfig call. On a fresh install (devcon just
+        // in a single SetDisplayConfig call. On a fresh install (the installer just
         // activated the driver) Windows may assign the VDD to (0,0) and displace
         // the physical monitor to (1920,0). ccd_deactivate_vdd_path only clears
         // the ACTIVE flag — without also zeroing the physical source position the
@@ -4316,6 +4477,20 @@ this line is nonsense
         assert!(line.starts_with("🔆"), "the SET call failed: {line}");
         let after = VirtualDisplay::query_sdr_white_level(&device).unwrap();
         assert!((after - before).abs() < 0.02, "level moved: {before} -> {after}");
+    }
+
+    /// Read-only: the search `--install-vdd` / `--uninstall-vdd` rely on finds
+    /// the installed driver's device, and agrees with the present-only lookup
+    /// the rest of this module uses. Needs a box with MttVDD installed.
+    #[test]
+    #[ignore = "needs the virtual display driver installed — run explicitly"]
+    fn vdd_device_search_live() {
+        let mut all = 0u32;
+        VirtualDisplay::for_each_vdd_device(|_, _| all += 1).expect("enumerate devices");
+        assert!(all >= 1, "no {VDD_HARDWARE_ID} device found — is the driver installed?");
+        assert!(VirtualDisplay::find_devnode().is_some(), "present-only lookup disagrees");
+        let inf = VirtualDisplay::new().bundled_inf();
+        println!("{VDD_HARDWARE_ID} devices: {all}; bundled INF: {inf:?}");
     }
 
     #[test]
