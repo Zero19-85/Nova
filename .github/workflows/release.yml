@@ -1,0 +1,222 @@
+# Build, test and package Nova from source.
+#
+# Every push to main, every pull request and every v* tag builds the host
+# (nova-server.exe, nova_shim.dll, nova-relay.exe) in release mode, runs the
+# workspace tests, compiles the installer and uploads the unsigned files as
+# workflow artifacts. A v* tag also attaches them to a DRAFT GitHub Release.
+#
+# These are the builds SignPath signs: everything comes from this repository at
+# one commit, dependencies are pinned by Cargo.lock (--locked), and the
+# toolchain, Inno Setup and every action are pinned to exact versions.
+# No build cache is used, so nothing from an earlier run can reach a release.
+
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.96.0"
+  INNO_SETUP_URL: https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe
+  INNO_SETUP_SHA256: 8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0
+
+jobs:
+  build:
+    name: Build, test and package (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --no-self-update
+          rustup default $env:RUST_TOOLCHAIN
+          rustc --version
+          cargo --version
+
+      # One product version for every file SignPath signs: the workspace
+      # version in Cargo.toml, MyAppFileVersion in nova.iss and, for a release,
+      # the tag (v<version>, optionally with a suffix such as v0.1.0-beta.1).
+      - name: Check versions agree
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $server = ($meta.packages | Where-Object name -eq 'nova-server').version
+          $relay = ($meta.packages | Where-Object name -eq 'nova-relay').version
+          $iss = (Select-String -Path nova.iss -Pattern '^#define MyAppFileVersion "([^"]+)"').Matches[0].Groups[1].Value
+          "nova-server $server, nova-relay $relay, nova.iss $iss"
+          if ($server -ne $relay -or $server -ne $iss) {
+            throw "Versions disagree: nova-server $server, nova-relay $relay, nova.iss MyAppFileVersion $iss"
+          }
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -notmatch "^v$([regex]::Escape($server))(-[0-9A-Za-z.-]+)?$") {
+            throw "Tag $env:REF_NAME does not match the workspace version $server (expected v$server or v$server-<suffix>)"
+          }
+          "version=$server" >> $env:GITHUB_OUTPUT
+
+      # nova_shim.dll imports nvEncodeAPI64.dll, which only an NVIDIA display
+      # driver installs; this runner has none, so nothing linking the shim
+      # would load. A stub (.github/ci/nvenc_stub.c) answering "no encode
+      # device" stands in for the tests. It lives outside dist/, is on PATH for
+      # the test step only, and is never packaged.
+      - name: Build the test-only NVENC stand-in
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dir = Join-Path $env:RUNNER_TEMP 'nvenc-stub'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /LD /O2 .github\ci\nvenc_stub.c /Fe:`"$dir\nvEncodeAPI64.dll`" /Fo:`"$dir\\`""
+          if ($LASTEXITCODE) { throw "Building the NVENC stand-in failed" }
+          "NVENC_STUB_DIR=$dir" >> $env:GITHUB_ENV
+
+      - name: Test the workspace
+        run: |
+          $env:PATH = "$env:NVENC_STUB_DIR;$env:PATH"
+          cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p nova-server -p nova-relay
+
+      - name: Check version resources
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $bad = 0
+          foreach ($f in 'nova-server.exe', 'nova_shim.dll', 'nova-relay.exe') {
+            $v = (Get-Item "target/release/$f").VersionInfo
+            "{0,-16} product={1} product version={2} file version={3} ({4})" -f $f, $v.ProductName, $v.ProductVersion, $v.FileVersion, $v.FileDescription
+            if ($v.ProductName -ne 'Nova' -or $v.ProductVersion -ne $env:VERSION -or $v.FileVersion -ne $env:VERSION) { $bad++ }
+          }
+          if ($bad) { throw "$bad file(s) carry the wrong product name or version" }
+
+      # The installer ships upstream's signed driver files unmodified; a
+      # checkout that altered them would produce a driver Windows refuses.
+      - name: Check the bundled driver signatures
+        run: |
+          $files = Get-ChildItem VirtualDisplayDriver/SignedDrivers -Recurse -Include *.dll, *.cat
+          if (-not $files) { throw "No driver files found under VirtualDisplayDriver/SignedDrivers" }
+          $bad = 0
+          foreach ($f in $files) {
+            $s = Get-AuthenticodeSignature $f.FullName
+            "$($s.Status) $($f.FullName) ($($s.SignerCertificate.Subject))"
+            if ($s.Status -ne 'Valid') { $bad++ }
+          }
+          if ($bad) { throw "$bad driver file(s) without a valid signature" }
+
+      - name: Install Inno Setup 7.1.1
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest -UseBasicParsing $env:INNO_SETUP_URL -OutFile $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          if ($hash -ne $env:INNO_SETUP_SHA256) { throw "Inno Setup download hash $hash does not match the pinned $env:INNO_SETUP_SHA256" }
+          $dir = Join-Path $env:RUNNER_TEMP 'InnoSetup'
+          Start-Process $exe -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/ALLUSERS', "/DIR=`"$dir`""
+          $iscc = Join-Path $dir 'ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found in $dir after installing Inno Setup" }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Compile the installer
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          & $env:ISCC /Q "/Odist\installer" "/FNova_Setup_$env:VERSION" nova.iss
+          if ($LASTEXITCODE) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $setup = Get-Item "dist\installer\Nova_Setup_$env:VERSION.exe"
+          # Inno Setup pads its version strings with spaces.
+          $product = "$($setup.VersionInfo.ProductName)".Trim()
+          $productVersion = "$($setup.VersionInfo.ProductVersion)".Trim()
+          "$($setup.Name): product=$product product version=$productVersion"
+          if ($product -ne 'Nova' -or $productVersion -ne $env:VERSION) { throw "The installer carries the wrong product name or version" }
+
+      - name: Stage the files
+        run: |
+          New-Item -ItemType Directory -Force dist\binaries | Out-Null
+          Copy-Item target\release\nova-server.exe, target\release\nova_shim.dll, target\release\nova-relay.exe dist\binaries
+          foreach ($d in 'dist\binaries', 'dist\installer') {
+            Get-ChildItem $d -File | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
+              Set-Content -Encoding ascii "$d\SHA256SUMS.txt"
+            Get-Content "$d\SHA256SUMS.txt"
+          }
+
+      - name: Upload the unsigned binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nova-binaries-unsigned-${{ steps.version.outputs.version }}
+          path: dist/binaries/
+          if-no-files-found: error
+
+      - name: Upload the unsigned installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nova-installer-unsigned-${{ steps.version.outputs.version }}
+          path: dist/installer/
+          if-no-files-found: error
+
+  release:
+    name: Attach to a draft GitHub Release
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nova-*-unsigned-${{ needs.build.outputs.version }}
+          path: dist
+
+      # A new release is created as a DRAFT: the files are unsigned, and the
+      # release is published once SignPath-signed files have replaced them.
+      # An existing release (draft or not) only gets the files (re)attached.
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          POLICY_URL: ${{ github.server_url }}/${{ github.repository }}#code-signing-policy
+        run: |
+          set -euo pipefail
+          mkdir -p upload
+          cp dist/nova-binaries-unsigned-*/nova-server.exe dist/nova-binaries-unsigned-*/nova_shim.dll dist/nova-binaries-unsigned-*/nova-relay.exe upload/
+          cp dist/nova-installer-unsigned-*/*.exe upload/
+          (cd upload && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" upload/* --clobber
+          else
+            cat > notes.md <<EOF
+          > Draft created by CI from commit ${SHA} ([build log](${RUN_URL})). The attached files are unsigned: replace them with the SignPath-signed files, then delete this line and publish.
+
+          Free code signing provided by [SignPath.io](https://signpath.io), using a certificate by [SignPath Foundation](https://signpath.org).
+          See the [code signing policy](${POLICY_URL}).
+
+          SHA-256 checksums are in \`SHA256SUMS.txt\`.
+          EOF
+            gh release create "$TAG" upload/* --draft --verify-tag --title "Nova $TAG" --notes-file notes.md
+          fi

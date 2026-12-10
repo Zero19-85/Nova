@@ -56,6 +56,7 @@ fn main() {
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoder.h");
     println!("cargo:rerun-if-changed=shim/NvEncoder/NvEncoderD3D11.h");
     println!("cargo:rerun-if-changed=shim/include/nvEncodeAPI.h");
+    println!("cargo:rerun-if-changed=shim/nvencodeapi.def");
     println!("cargo:rerun-if-changed=../build-support/version_rc.rs");
 
     // ── UAC manifest + app icon (nova-server binary only) ────────────────────
@@ -97,6 +98,8 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
         .expect("cl.exe not found — install Visual Studio C++ Build Tools (v143 or later)");
     let link = cc::windows_registry::find_tool(target, "link.exe")
         .expect("link.exe not found — install Visual Studio C++ Build Tools");
+    let lib = cc::windows_registry::find_tool(target, "lib.exe")
+        .expect("lib.exe not found — install Visual Studio C++ Build Tools");
 
     let srcs = [
         "shim/shim.cpp",
@@ -166,6 +169,22 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
         env!("CARGO_PKG_VERSION"),
     );
 
+    // NVENC import library, generated from shim/nvencodeapi.def rather than
+    // taken from the Video Codec SDK, so the build needs only this repository
+    // and Visual Studio. It names exactly the two functions NvEncoder.cpp calls
+    // in nvEncodeAPI64.dll — the same imports the SDK's library gave
+    // (developer rule #1: nothing new reaches the NVENC link).
+    let nvenc_lib = out_dir.join("nvencodeapi.lib");
+    let machine = if target.starts_with("aarch64") { "ARM64" } else { "X64" };
+    let status = lib.to_command()
+        .arg("/nologo")
+        .arg(format!("/DEF:{manifest_dir}/shim/nvencodeapi.def"))
+        .arg(format!("/MACHINE:{machine}"))
+        .arg(format!("/OUT:{}", nvenc_lib.display()))
+        .status()
+        .expect("Failed to spawn lib.exe");
+    assert!(status.success(), "lib.exe failed to build nvencodeapi.lib from shim/nvencodeapi.def");
+
     // ── Step 2: link .objs → nova_shim.dll  +  nova_shim.lib (import lib) ───
     let dll_in_out = out_dir.join("nova_shim.dll");
     let implib     = out_dir.join("nova_shim.lib");
@@ -176,9 +195,9 @@ fn build_shim_dll(target: &str, manifest_dir: &str, out_dir: &Path, dll_dest: &P
        .arg(format!("/OUT:{}", dll_in_out.display()))
        .arg(format!("/IMPLIB:{}", implib.display()))
        // Windows SDK + MSVC CRT libs come from the env set by find_tool.
-       // NVENC SDK: import lib for nvencodeapi.dll (ships with NVIDIA driver).
-       .arg("/LIBPATH:C:/NVSDK/Lib/win/x64")
-       .arg("nvencodeapi.lib")
+       // NVENC: import lib for nvEncodeAPI64.dll (ships with the NVIDIA
+       // driver), generated above.
+       .arg(&nvenc_lib)
        // D3D / DXGI / compiler
        .arg("d3d11.lib")
        .arg("dxgi.lib")

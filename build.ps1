@@ -23,7 +23,8 @@ $BuildProfile = if ($Debug) { "debug" } else { "release" }
 $CargoArgs    = @(if (-not $Debug) { "--release" })
 $ExePath      = "target\$BuildProfile\nova-server.exe"
 $DllPath      = "target\$BuildProfile\nova_shim.dll"
-$NvencLib     = "C:\NVSDK\Lib\win\x64\nvencodeapi.lib"
+# No NVIDIA Video Codec SDK install is needed: nova-server\build.rs generates
+# the NVENC import library from nova-server\shim\nvencodeapi.def.
 
 Write-Host ""
 Write-Host "=== Nova Build ($BuildProfile) ===" -ForegroundColor Cyan
@@ -36,13 +37,6 @@ if (-not (Get-Command "cargo" -ErrorAction SilentlyContinue)) {
     $ok = $false
 } else {
     Write-Host "  [OK] $(cargo --version)" -ForegroundColor Green
-}
-
-if (-not (Test-Path $NvencLib)) {
-    Write-Host "  [MISSING] $NvencLib - install the NVIDIA Video Codec SDK" -ForegroundColor Red
-    $ok = $false
-} else {
-    Write-Host "  [OK] NVENC SDK at $NvencLib" -ForegroundColor Green
 }
 
 # where.exe exits 1 when cl.exe is not on PATH (the normal case outside a

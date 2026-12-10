@@ -4660,8 +4660,12 @@ this line is nonsense
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("vdd_settings.xml");
 
-        let template = std::path::Path::new(r"C:\VDD.Control.25.7.23\Dependencies\vdd_settings.xml");
+        // The repository's copy of upstream's template (VDD.Control 25.7.23,
+        // byte-identical), so the test runs on any checkout, CI included.
+        let template = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(r"..\VirtualDisplayDriver\Dependencies\vdd_settings.xml");
         assert!(template.exists(), "reference template missing: {}", template.display());
+        let template = template.as_path();
         std::fs::copy(template, &path).expect("copy template");
 
         // Already present (resolution @30 exists, 60 already a global rate)

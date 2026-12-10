@@ -1,0 +1,10 @@
+; Import definitions for NVIDIA's NVENC runtime, nvEncodeAPI64.dll, which the
+; NVIDIA display driver installs. build.rs turns this into nvencodeapi.lib with
+; lib.exe, so a build needs no copy of the Video Codec SDK's own import library.
+; These are the only two entry points nova_shim.dll calls (NvEncoder.cpp); every
+; other NVENC function is reached through the table NvEncodeAPICreateInstance
+; fills in.
+LIBRARY nvEncodeAPI64.dll
+EXPORTS
+    NvEncodeAPICreateInstance
+    NvEncodeAPIGetMaxSupportedVersion
