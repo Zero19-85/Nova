@@ -762,11 +762,8 @@ Tunables at the top of the module: `MAX_SPEED_PX_S`, `DEADZONE`,
 - **Tiers 2–3 are planned but not started**: Echo receiver reports, adaptive FEC
   (today it is fixed 10%, and `min_parity_shards = 2` gives a 1-packet frame 200%
   overhead), QoS with longer memory, and multi-slice frames.
-- **`cargo test --workspace` fails in `echo-android`** with
-  `STATUS_ILLEGAL_INSTRUCTION` — the deliberate panic-across-FFI test aborts the
-  process under parallel execution. **Pre-existing**, verified on the parent
-  commit. Test per-crate (`-p nova-core`, `-p nova-server`, `-p echo-client`)
-  until it is fixed.
+- **`cargo test --workspace --locked` passes** (2026-12-10), `echo-android`
+  included; CI (`.github/workflows/release.yml`) runs it on every push and PR.
 
 ## Previous Phase (2026-08-20): **ZERO-CONFIG WAN IS LIVE** — streamed to a phone
 on 5G with nothing forwarded by hand
