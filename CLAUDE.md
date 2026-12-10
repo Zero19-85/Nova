@@ -171,10 +171,16 @@ input desktop is positively `Default` (`interactive_desktop_confirmed`, not
 merely "not secure"). Logs: `🕶️ Sign-in screen is up — skipping the boot VDD
 cycle`, `🩹 … parking it`, `🖥️ Signed in — finishing the display repair`.
 **Rule: never touch the VDD devnode's enable state, or SetDisplayConfig, on the
-secure desktop except to PARK it.** PRESHUTDOWN was considered and rejected:
-the user session is logged off before services get PRESHUTDOWN, so the
-desktop is already the secure one by then; the teardown's devnode disable is
-what makes the next boot safe, and it works there.
+secure desktop except to PARK it.** A PRESHUTDOWN *display repair* was
+considered and rejected: the user session is logged off before services get
+PRESHUTDOWN, so the desktop is already the secure one by then; the teardown's
+devnode disable is what makes the next boot safe, and it works there.
+**2026-12-10 (branch `release/0.1.6.0`):** the service now accepts PRESHUTDOWN
+for the PARK alone. After `stop_host`, on an OS shutdown only (never a plain
+stop), `VirtualDisplay::park_at_system_shutdown` disables a devnode the Worker
+teardown never reached (crash, kill, lost `WM_ENDSESSION` race), from SYSTEM,
+with no CCD call. Normally one status query; log `🩹 Shutdown: the VDD devnode
+is still enabled`. The boot-time park above stays as the net behind it.
 
 **Wake-on-LAN (`wol.rs`, `echo-client/src/wol.rs`):** the host publishes its
 LAN adapter's real MAC — Echo `_echo._tcp` TXT `mac=`, and `_nvstream` TXT +

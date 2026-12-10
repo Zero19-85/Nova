@@ -131,6 +131,7 @@ extern "C" {
     ) -> i32;
     fn CleanupEncoder(encoder: *mut c_void) -> i32;
     fn RequestIdrFrame(encoder: *mut c_void);
+    fn EncodeRequestPending() -> i32;
     fn ReconfigureBitrate(bitrate_kbps: i32, fps: i32) -> i32;
 
     /// Record a client-reported lost range for the ENCODE thread to repair
@@ -406,6 +407,15 @@ pub fn sdr_white_level() -> f32 {
 /// handle is needed.
 pub fn request_idr_global() {
     unsafe { RequestIdrFrame(std::ptr::null_mut()) };
+}
+
+/// Is a forced IDR or a queued repair waiting for the next `EncodeFrame`?
+///
+/// Both are applied only when a frame is encoded, so a capture loop that is
+/// throttling duplicates on a still screen asks this to decide whether the
+/// next slot must encode anyway. Callable from any thread.
+pub fn encode_request_pending() -> bool {
+    unsafe { EncodeRequestPending() != 0 }
 }
 
 /// Retarget NVENC's CBR rate control to the bitrate the client negotiated in

@@ -610,6 +610,12 @@ impl VirtualDisplay {
     /// malfunctioning, which is still "enabled" from our orchestration
     /// standpoint (a disable/enable cycle would still be meaningful).
     pub fn is_enabled(&self) -> bool {
+        Self::devnode_enabled()
+    }
+
+    /// [`Self::is_enabled`] without an instance, for the Master's shutdown
+    /// backstop ([`Self::park_at_system_shutdown`]).
+    fn devnode_enabled() -> bool {
         let Some(devinst) = Self::find_devnode() else {
             return false;
         };
@@ -1908,6 +1914,46 @@ impl VirtualDisplay {
         // which picks its own mode — the same "Windows guesses" path as the
         // teardown — so the persisted baseline gets the last word.
         self.reassert_physical_baseline(why);
+    }
+
+    /// The Master's backstop at OS shutdown (service PRESHUTDOWN): park a VDD
+    /// devnode that no Worker teardown got to.
+    ///
+    /// A clean teardown always leaves the devnode disabled, so normally this
+    /// is one status query and nothing else. It acts only when the Worker
+    /// crashed, was killed mid-stream, or lost its own `WM_ENDSESSION` race,
+    /// which leaves the VDD enabled and primary. Parked here, the next boot
+    /// starts with only the physical display present, so Windows lights it
+    /// from its own database entry and the sign-in screen is visible, instead
+    /// of relying on the boot-time park in [`Self::ensure_enabled_at_boot`].
+    ///
+    /// Only the PnP disable, never `SetDisplayConfig`: by PRESHUTDOWN the
+    /// user session has been logged off and the input desktop is the secure
+    /// one, where every CCD call fails with error 5 (2026-11-09) but a device
+    /// disable still works. Static and instance-free on purpose: a
+    /// `VirtualDisplay` value would run its teardown in `Drop`.
+    pub fn park_at_system_shutdown() {
+        if !Self::devnode_enabled() {
+            return;
+        }
+        println!("🩹 Shutdown: the VDD devnode is still enabled (no Worker teardown reached it) \
+            — parking it so the next boot starts on the physical display");
+        const ATTEMPTS: u32 = 3;
+        for attempt in 1..=ATTEMPTS {
+            match Self::set_enabled_native(false) {
+                Ok(true) => {
+                    println!("✅ Shutdown: VDD devnode parked");
+                    return;
+                }
+                Ok(false) => return, // driver not present after all
+                Err(e) if attempt < ATTEMPTS => {
+                    println!("⏳ Shutdown VDD park attempt {attempt}/{ATTEMPTS} failed: {e} — retrying");
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                Err(e) => println!("⚠️  Shutdown VDD park gave up: {e} (the next boot parks it on \
+                    the sign-in screen instead)"),
+            }
+        }
     }
 
     /// See [`Self::boot_heal_pending`]. Cheap enough to poll every loop pass.

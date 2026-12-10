@@ -2660,8 +2660,14 @@ impl StaticRefine {
     }
 
     /// Should this still slot re-send the cached frame?
-    fn is_due(&mut self, now: Instant) -> bool {
-        let due = !self.converged
+    ///
+    /// `encode_requested` = the encoder holds a forced IDR or a queued repair
+    /// ([`encoder::encode_request_pending`]). Either one is applied only when a
+    /// frame is encoded, so on a converged still screen a client's keyframe
+    /// request used to wait up to [`Self::KEEPALIVE`] for the next keep-alive.
+    fn is_due(&mut self, now: Instant, encode_requested: bool) -> bool {
+        let due = encode_requested
+            || !self.converged
             || self.last_sent.map_or(true, |t| now.saturating_duration_since(t) >= Self::KEEPALIVE);
         if due {
             self.last_sent = Some(now);
@@ -4132,7 +4138,7 @@ pub async fn run_worker() -> Result<()> {
                 // Cadence throttle only, and only once the picture is already
                 // sharp — see StaticRefine.
                 if client_connected
-                    && static_refine.is_due(Instant::now())
+                    && static_refine.is_due(Instant::now(), encoder::encode_request_pending())
                 {
                     texture_to_encode = capturer.cached_texture().cloned();
                     encoding_duplicate = texture_to_encode.is_some();
@@ -5788,7 +5794,7 @@ pub async fn run() -> Result<()> {
                 // sharp — see StaticRefine. Mirrors the Worker loop.
                 if client_connected
                     && video_learned
-                    && static_refine.is_due(Instant::now())
+                    && static_refine.is_due(Instant::now(), encoder::encode_request_pending())
                 {
                     texture_to_encode = capturer.cached_texture().cloned();
                     encoding_duplicate = texture_to_encode.is_some();
@@ -5967,23 +5973,23 @@ mod tests {
         // Refining duplicates are tens of KB: every slot submits, so CBR can
         // spend the idle bitrate sharpening the still picture.
         for (i, bytes) in [84_000usize, 70_000, 52_000, 35_000, 9_000].into_iter().enumerate() {
-            assert!(r.is_due(t0), "slot {i} was throttled while the picture was still converging");
+            assert!(r.is_due(t0, false), "slot {i} was throttled while the picture was still converging");
             assert!(r.duplicate_encoded(bytes, BUDGET, t0).is_none());
         }
         // Two small duplicates are not yet proof...
         for _ in 0..2 {
-            assert!(r.is_due(t0));
+            assert!(r.is_due(t0, false));
             r.duplicate_encoded(500, BUDGET, t0);
         }
         // ...a third makes it converged.
-        assert!(r.is_due(t0));
+        assert!(r.is_due(t0, false));
         r.duplicate_encoded(480, BUDGET, t0);
 
         // Throttled from the next slot — everything further is padding...
-        assert!(!r.is_due(t0 + Duration::from_millis(10)), "kept paying full rate after convergence");
+        assert!(!r.is_due(t0 + Duration::from_millis(10), false), "kept paying full rate after convergence");
         // ...but the stream is never silent: the keep-alive still comes due.
         assert!(
-            r.is_due(t0 + Duration::from_millis(210)),
+            r.is_due(t0 + Duration::from_millis(210), false),
             "keep-alive never fired — a long static scene would starve the decoder",
         );
     }
@@ -5995,10 +6001,10 @@ mod tests {
         let t0 = Instant::now();
         let mut r = StaticRefine::new();
         for bytes in [500usize, 500, 40_000, 500, 500] {
-            assert!(r.is_due(t0));
+            assert!(r.is_due(t0, false));
             r.duplicate_encoded(bytes, BUDGET, t0);
         }
-        assert!(r.is_due(t0), "converged on a run the large duplicate had broken");
+        assert!(r.is_due(t0, false), "converged on a run the large duplicate had broken");
     }
 
     /// The bug of 2026-12-10: Echo's still-screen keyframe lands a second into
@@ -6009,16 +6015,36 @@ mod tests {
         let t0 = Instant::now();
         let mut r = StaticRefine::new();
         for _ in 0..3 {
-            r.is_due(t0);
+            r.is_due(t0, false);
             r.duplicate_encoded(400, BUDGET, t0);
         }
-        assert!(!r.is_due(t0 + Duration::from_millis(50)), "precondition: throttled");
+        assert!(!r.is_due(t0 + Duration::from_millis(50), false), "precondition: throttled");
 
         r.restart(); // the keyframe went out
         assert!(
-            r.is_due(t0 + Duration::from_millis(60)),
+            r.is_due(t0 + Duration::from_millis(60), false),
             "a keyframe on a still screen was left to sharpen at the keep-alive cadence",
         );
+    }
+
+    /// A client's keyframe request on a converged still screen is encoded on
+    /// the next slot, not at the next keep-alive up to 200 ms later.
+    #[test]
+    fn a_pending_keyframe_request_is_not_held_for_the_keep_alive() {
+        let t0 = Instant::now();
+        let mut r = StaticRefine::new();
+        for _ in 0..3 {
+            r.is_due(t0, false);
+            r.duplicate_encoded(400, BUDGET, t0);
+        }
+        assert!(!r.is_due(t0 + Duration::from_millis(20), false), "precondition: throttled");
+        assert!(
+            r.is_due(t0 + Duration::from_millis(30), true),
+            "a pending IDR waited for the keep-alive",
+        );
+        // The request counted as a send: the keep-alive restarts from it.
+        assert!(!r.is_due(t0 + Duration::from_millis(200), false));
+        assert!(r.is_due(t0 + Duration::from_millis(230), false));
     }
 
     /// Content the encoder never settles on must not hold a still screen at
@@ -6029,16 +6055,16 @@ mod tests {
         let mut r = StaticRefine::new();
         let mut reports = 0;
         for _ in 0..StaticRefine::MAX_FULL_RATE {
-            assert!(r.is_due(t0));
+            assert!(r.is_due(t0, false));
             reports += r.duplicate_encoded(60_000, BUDGET, t0).is_some() as u32;
         }
         assert_eq!(reports, 1, "the capped episode must be logged exactly once");
-        assert!(!r.is_due(t0 + Duration::from_millis(10)), "the cap did not end full-rate refinement");
+        assert!(!r.is_due(t0 + Duration::from_millis(10), false), "the cap did not end full-rate refinement");
 
         // A second capped episode inside a minute is not logged again.
         r.restart();
         for _ in 0..StaticRefine::MAX_FULL_RATE {
-            r.is_due(t0);
+            r.is_due(t0, false);
             assert!(r.duplicate_encoded(60_000, BUDGET, t0 + Duration::from_secs(5)).is_none());
         }
     }
@@ -6087,14 +6113,14 @@ mod tests {
         let t0 = Instant::now();
         let mut r = StaticRefine::new();
         for _ in 0..StaticRefine::MAX_FULL_RATE {
-            r.is_due(t0);
+            r.is_due(t0, false);
             r.duplicate_encoded(400, BUDGET, t0);
         }
-        assert!(!r.is_due(t0 + Duration::from_millis(10)), "precondition: throttled");
+        assert!(!r.is_due(t0 + Duration::from_millis(10), false), "precondition: throttled");
 
         r.restart(); // a real captured frame
         assert!(
-            r.is_due(t0 + Duration::from_millis(20)),
+            r.is_due(t0 + Duration::from_millis(20), false),
             "a new static episode must refine at full rate, not inherit the throttle",
         );
     }

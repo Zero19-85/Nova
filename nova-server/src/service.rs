@@ -197,6 +197,10 @@ const SERVICE_DISPLAY_NAME: &str = "Nova Game Streaming Launcher";
 const SERVICE_CONTROL_SESSIONCHANGE: u32 = 0x0000_000E;
 /// `SERVICE_ACCEPT_SESSIONCHANGE` — ditto.
 const SERVICE_ACCEPT_SESSIONCHANGE: u32 = 0x0000_0080;
+/// `SERVICE_CONTROL_PRESHUTDOWN` / `SERVICE_ACCEPT_PRESHUTDOWN`, spelled out
+/// beside the session-change pair for the same reason.
+const SERVICE_CONTROL_PRESHUTDOWN: u32 = 0x0000_000F;
+const SERVICE_ACCEPT_PRESHUTDOWN: u32 = 0x0000_0100;
 /// `WTSGetActiveConsoleSessionId` sentinel meaning "no console session".
 const NO_SESSION: u32 = 0xFFFF_FFFF;
 /// `SERVICE_NO_CHANGE` — "leave this field as-is" for `ChangeServiceConfigW`.
@@ -213,6 +217,10 @@ static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static STOP_EVENT: AtomicIsize = AtomicIsize::new(0);
 /// Auto-reset event: set to wake the worker early (session change).
 static WAKE_EVENT: AtomicIsize = AtomicIsize::new(0);
+/// Set when the stop came from the OS shutting down (PRESHUTDOWN or
+/// SHUTDOWN) rather than a plain service stop; enables the VDD park backstop.
+static SYSTEM_SHUTTING_DOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn load_handle(slot: &AtomicIsize) -> HANDLE {
     HANDLE(slot.load(Ordering::Acquire) as *mut c_void)
@@ -399,8 +407,16 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
 }
 
 /// Controls the service accepts while RUNNING.
+///
+/// PRESHUTDOWN, not only SHUTDOWN: SHUTDOWN gives every service together a
+/// few seconds before the process is killed, which the Worker grace wait alone
+/// can exceed; PRESHUTDOWN arrives earlier and waits for the stop to finish.
+/// A service that has stopped on PRESHUTDOWN is not sent SHUTDOWN.
 fn accepted() -> u32 {
-    SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
+    SERVICE_ACCEPT_STOP
+        | SERVICE_ACCEPT_SHUTDOWN
+        | SERVICE_ACCEPT_PRESHUTDOWN
+        | SERVICE_ACCEPT_SESSIONCHANGE
 }
 
 /// SCM control handler. STOP/SHUTDOWN ⇒ signal stop; SESSIONCHANGE ⇒ wake the
@@ -412,7 +428,10 @@ unsafe extern "system" fn handler_ex(
     _context: *mut c_void,
 ) -> u32 {
     match control {
-        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN | SERVICE_CONTROL_PRESHUTDOWN => {
+            if control != SERVICE_CONTROL_STOP {
+                SYSTEM_SHUTTING_DOWN.store(true, Ordering::Release);
+            }
             report_status(SERVICE_STOP_PENDING, 0, 0);
             let _ = SetEvent(load_handle(&STOP_EVENT));
         }
@@ -437,10 +456,13 @@ fn report_status(state: SERVICE_STATUS_CURRENT_STATE, controls: u32, exit_code: 
         dwWin32ExitCode: exit_code,
         dwServiceSpecificExitCode: 0,
         dwCheckPoint: 0,
-        dwWaitHint: if state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING {
-            3000
-        } else {
-            0
+        // A stop can take ~10 s (the 6 s Worker grace, the 3 s runtime
+        // shutdown, the router release); under PRESHUTDOWN the SCM uses this
+        // hint to judge whether the service is still making progress.
+        dwWaitHint: match state {
+            SERVICE_START_PENDING => 3000,
+            SERVICE_STOP_PENDING => 12_000,
+            _ => 0,
         },
     };
     unsafe {
@@ -817,6 +839,13 @@ fn service_worker(stop: HANDLE, wake: HANDLE) {
     // stop, then grace-waits before the TerminateProcess backstop.
     if let Some(h) = host.take() {
         stop_host(&h);
+    }
+    // OS shutdown only: a VDD left enabled by a Worker that never reached its
+    // teardown is parked here, from SYSTEM, so the next boot comes up on the
+    // physical display. A plain stop skips it: the next Worker heals an
+    // orphaned VDD itself, with the CCD repair this path cannot do.
+    if SYSTEM_SHUTTING_DOWN.load(Ordering::Acquire) {
+        crate::virtual_display::VirtualDisplay::park_at_system_shutdown();
     }
     println!("🛑 Service stop: Worker stopped — shutting down the Master's network stack");
 

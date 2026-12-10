@@ -2712,6 +2712,16 @@ extern "C" __declspec(dllexport) void RequestIdrFrame(void* /*encoder*/) {
     g_force_idr.store(true);
 }
 
+// Non-zero while a forced IDR or a queued repair is waiting for the next
+// EncodeFrame. Both are consumed only when a frame is encoded, and on a still
+// screen the capture loop sends a frame only every 200 ms unless it knows one
+// is owed -- so it asks here. Read-only; callable from any thread.
+extern "C" __declspec(dllexport) int EncodeRequestPending() {
+    if (g_force_idr.load()) return 1;
+    std::lock_guard<std::mutex> lk(g_repairMutex);
+    return g_repairPending ? 1 : 0;
+}
+
 // ==================== REFERENCE-FRAME INVALIDATION ====================
 // Non-zero return = the client's [first,last] range was invalidated in the
 // DPB; the next encoded P-frame references an older good frame, so the client
