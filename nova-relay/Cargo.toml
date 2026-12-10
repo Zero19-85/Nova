@@ -1,6 +1,6 @@
 [package]
 name = "nova-relay"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Minimal signaling relay for Nova/Echo development"
@@ -19,3 +19,6 @@ hyper-util = { workspace = true }
 http-body-util = { workspace = true }
 clap = { workspace = true }
 hex = { workspace = true }
+
+[build-dependencies]
+cc = "1.0"
