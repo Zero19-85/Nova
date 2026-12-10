@@ -1,5 +1,14 @@
 # HANDOFF — Echo for Xbox (UWP)
 
+**Status (2026-12-10): PUBLISHED ON THE MICROSOFT STORE** as **Echo Stream
+Client**, Store ID `9NBGGQF3D377`. The current package is 0.1.5.0 (§22's rule
+still applies: the fourth version field must stay 0). Shipped and validated:
+4K120 HEVC Main10 / HDR10 at up to ~84 Mbps continuous (§21), controller rumble,
+the Opus microphone with auto-reconnect and the Menu + View overlay slider
+(§22), Wake-on-LAN from an offline card (§23), the console kept awake while
+streaming (§19), and duplicate input filtering (controller VKs dropped,
+0.1.5.0). The September status below is kept as the record of how it got there.
+
 **Status (2026-09-10): LIVE ON HARDWARE AT 4K120.** The console discovers the
 host over mDNS, pairs with a PIN, and decodes 3840x2160@120 HEVC in hardware
 onto a headless virtual display, with mouse, keyboard and controller reaching
@@ -1956,7 +1965,7 @@ load-bearing for frame pacing too, and that belongs in the reconsideration.
 If it persists, look at the client's decode/present pacing instead (`dropped`
 was 19% of decoded on 0.1.1.0).
 
-## 19. 0.1.3.0: the console dimmed a stream it could not see input for (2026-10-28) — console test OWED
+## 19. 0.1.3.0: the console dimmed a stream it could not see input for (2026-10-28) — SHIPPED
 
 **Symptom.** With keyboard/mouse reaching the PC via VirtualHere (or plugged
 into the PC), the Xbox pad sits untouched. After a few minutes the console
@@ -2008,7 +2017,7 @@ rebuild FFmpeg with a high-resolution wait. `lock` large = present thread
 holding the decoder. `wait`/`present` large = compositor pacing. A smooth
 `submit` tail under 8 ms = the sleep theory is wrong; look at the others.
 
-## 21. Stream quality: resolution/fps presets + bitrate slider (2026-10-30, built into 0.1.3.0, console test OWED)
+## 21. Stream quality: resolution/fps presets + bitrate slider (2026-10-30, built into 0.1.3.0) — SHIPPED, 4K120 validated at ~84 Mbps
 
 **Why.** Every Xbox session asked for a flat `kStreamBitrate = 40000`, so
 4K120 ran at 39,488 Kbps (the encoder sat at its budget ~99% of gameplay)
@@ -2053,7 +2062,7 @@ snaps to 18), drag to 40 (MANUAL), restart the app: 1080p60 / 40 MANUAL
 survives. Watch §18.3 (`dropped overflow`) at 84 Mbps — bigger frames are more
 decode work per frame, and that queue was already the 4K120 weak point.
 
-## 22. Microphone dies when the controller powers off; mic slider in the overlay (2026-11-08, 0.1.4.0, console test OWED)
+## 22. Microphone dies when the controller powers off; mic slider in the overlay (2026-11-08, 0.1.4.0) — SHIPPED
 
 **Symptom.** Headset on the controller; pad turns off and back on mid-stream;
 the mic stays dead until the stream is restarted.
@@ -2091,7 +2100,7 @@ bumps the THIRD field, never the fourth. Packages:
 `dist\EchoXbox-sideload-EchoXbox_0.1.4.0_x64.zip`,
 `AppPackages\EchoXbox\EchoXbox_0.1.4.0_x64_bundle.msixupload`.
 
-## 23. Wake-on-LAN from an OFFLINE card (2026-11-09, 0.1.4.0, console test OWED)
+## 23. Wake-on-LAN from an OFFLINE card (2026-11-09, 0.1.4.0) — SHIPPED
 
 **What.** A sleeping or shut-down PC used to vanish from the host list —
 nothing to press. Now every paired host in `hosts.json` that mDNS cannot see

@@ -1,5 +1,13 @@
 # Master Handoff Blueprint — Echo P2P (2026-08-13)
 
+> **Status 2026-12-10: SHIPPED.** The §0 table below is the 2026-08-13 snapshot
+> and is historical. Everything in it has since been committed, deployed and
+> live-confirmed: P2P punch, relay signalling, sealed media, RUDP/TLS tunnel,
+> zero-config WAN over UPnP (2026-08-20), Wi-Fi ↔ cellular handover
+> (2026-08-24), and the Android and Xbox clients. The Xbox client is on the
+> Microsoft Store as *Echo Stream Client* (`9NBGGQF3D377`). The protocol design
+> in this document is still authoritative.
+
 Read this before touching anything under `nova-core/`, `echo-client/`, or
 `nova-server/src/echo/`. `CLAUDE.md` still describes Nova as a single-crate
 project; that is stale — the repo is a Cargo workspace now (see §1).

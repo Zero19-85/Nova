@@ -4,13 +4,23 @@ A zero-copy, native Rust + C++ NVENC game-streaming host that speaks the Moonlig
 
 ---
 
-## Current State — **Alpha 2.0** (Session-Survival Architecture, Phase 17)
+## Current State — production (Session-Survival Architecture, Phase 17)
 
-Alpha 2.0's headline feature is **full lock-screen streaming**: reboot the host, connect from Moonlight, see the Windows login screen, and type your PIN with the remote mouse and keyboard. Getting there required splitting Nova into two processes and adding a third, short-lived one — see [Architecture](#architecture).
+Nova is in daily production use, serving **Moonlight** on any platform and **Echo**, Nova's own client, on Xbox and Android. Next up is [Nova 2.0 Beta](#nova-20-beta--upcoming): multi-seat concurrent streaming.
 
-Since then the same idea has been extended past the host: a session now survives the *client* disappearing too, and Echo finds the PC without being told where it is.
+| Client | Platform | Where to get it |
+|---|---|---|
+| **Echo Stream Client** | Xbox Series X\|S (UWP) | **Live on the Microsoft Store** — Store ID [`9NBGGQF3D377`](https://apps.microsoft.com/detail/9NBGGQF3D377) |
+| Echo | Android | APK built from `android/` (sideload) |
+| Moonlight | Any (Android, iOS, Windows, macOS, Linux, Xbox, …) | Unmodified — Nova speaks GameStream |
 
-**Echo now streams over the internet with nothing configured by hand** — live-confirmed 2026-08-20 to a phone on 5G. Nova asks the router for its port mappings over UPnP, publishes the public endpoint it gets back, and the client picks LAN or WAN per connection. See [Streaming from anywhere](#streaming-from-anywhere--zero-config-wan).
+What shipped, in short:
+
+- **4K 120 Hz HEVC Main10 / HDR10**, validated at up to **~84 Mbps continuous**, which is Nova's 4K120 bitrate ceiling.
+- **Lock-screen streaming**: reboot the host, connect, see the Windows login screen, and type your PIN with the remote mouse and keyboard. This needs Nova split into two processes plus a third, short-lived one. See [Architecture](#architecture).
+- **Sessions that outlive the client.** A client that drops keeps its display for ten minutes, and Echo hands a live stream between Wi-Fi and cellular without ending it.
+- **Zero-config WAN for Echo.** Nova asks the router for its port mappings over UPnP, publishes the public endpoint, and the client picks LAN or WAN per connection. See [Streaming from anywhere](#streaming-from-anywhere--zero-config-wan).
+- **Controller rumble, two-way audio, Wake-on-LAN**, plus the input and audio routing covered below.
 
 | Layer | Status |
 |---|---|
@@ -19,9 +29,9 @@ Since then the same idea has been extended past the host: a session now survives
 | Pairing PIN dialog across the process split (Master↔Worker relay) | ✅ Working |
 | RTSP handshake (OPTIONS/DESCRIBE/SETUP×3/ANNOUNCE/PLAY) | ✅ Working |
 | H.264 video (NVENC CBR, infinite GOP, intra-refresh) | ✅ Working |
-| HEVC Main8 / Main10 | ✅ Working (Xbox 4K@120 confirmed) |
+| HEVC Main8 / Main10 | ✅ Shipped — 4K@120, validated to ~84 Mbps continuous |
 | AV1 Main8 (SDR, low-overhead OBU) | ✅ Working (Pixel 9 Pro confirmed) |
-| HDR10 (HEVC Main10, BT.2020 PQ, MDCV/CLL SEI) | ✅ Working (Xbox confirmed) |
+| HDR10 (HEVC Main10, BT.2020 PQ, MDCV/CLL SEI, configurable SDR white level) | ✅ Shipped — Xbox (4K120) and Android |
 | 120 Hz negotiation (CCD-committed refresh) | ✅ Working |
 | Strict frame pacing (duplicate P-frames on a static desktop) | ✅ Working |
 | RTP packetizer + Reed-Solomon FEC | ✅ Working |
@@ -29,7 +39,9 @@ Since then the same idea has been extended past the host: a session now survives
 | Congestion control (loss-driven bitrate cut + ramp-back) | ✅ Working |
 | Audio (WASAPI loopback → Opus → RTP, AES-128-CBC) | ✅ Working |
 | Ghost audio sink + mid-session routing watchdog (follows an output you pick) | ✅ Working |
-| Mouse (absolute + raw relative), keyboard, gamepad (ViGEmBus) with rumble | ✅ Working |
+| Mouse (absolute + raw relative), keyboard, gamepad (ViGEmBus) | ✅ Working |
+| **Controller rumble / force feedback** → Moonlight (`0x010b`) and Echo | ✅ Shipped |
+| Duplicate input filtering: a controller button never also arrives as a keyboard key | ✅ Shipped (host-side, every client) |
 | Cursor compositing (WGC native; manual blend on DDA incl. HDR) | ✅ Working |
 | Universal Virtual Display Driver (all apps, headless) | ✅ Working |
 | VDD boots dormant — physical monitors undisturbed | ✅ Working |
@@ -45,6 +57,10 @@ Since then the same idea has been extended past the host: a session now survives
 | Per-session bitrate budget (resolution/fps ceiling, audio reserve) | ✅ Working |
 | Physical display-mode baseline — the monitor comes back as it was | ✅ Working |
 | Emergency display restore (logoff/shutdown/crash paths) | ✅ Working |
+| **Wake-on-LAN**: real NIC MAC published in both mDNS records and `/serverinfo`, NIC armed at start | ✅ Shipped |
+| Monitor wake state: the VDD is never enabled on the sign-in screen, so the physical monitor wakes lit after boot | ✅ Shipped |
+| Local stream recording (tray → Start Recording, MKV by remux, no re-encode) | ✅ Working |
+| Tray bug reporter (zips logs + specs, opens a prefilled GitHub issue, uploads nothing) | ✅ Working |
 | `nova.toml` runtime config (no recompile needed) | ✅ Working |
 | Inno Setup installer (driver + service install, upgrade-safe) | ✅ Working |
 
@@ -61,12 +77,18 @@ Echo runs over **one hole-punched UDP path**, with every datagram sealed under
 per-session AES-128-GCM keys exchanged over TLS. It shares Nova's capture,
 encoder and audio pipeline wholesale — Echo added framing, not media.
 
+**Echo for Xbox is published as _Echo Stream Client_ on the Microsoft Store**
+(Store ID [`9NBGGQF3D377`](https://apps.microsoft.com/detail/9NBGGQF3D377)).
+It is a native UWP app: FFmpeg driving D3D11VA for 4K120 hardware decode, HDR10
+engaged only while a stream runs, XAudio2 for game audio. Echo for Android is
+built from `android/`. Moonlight clients keep working unchanged beside both.
+
 | Capability | Status |
 |---|---|
 | NAT hole punching + relay signalling (no port forwarding) | ✅ Working |
 | Per-session sealed media (AES-128-GCM, FEC over ciphertext) | ✅ Working |
 | Android client — HEVC via MediaCodec onto a SurfaceView | ✅ Working |
-| **Xbox client (UWP) — 4K120 HEVC, HDR10 while streaming, game audio** | ✅ Working |
+| **Xbox client (UWP) — 4K120 HEVC Main10 / HDR10, game audio — on the Microsoft Store** | ✅ Shipped |
 | GameStream PIN pairing from the client, RSA-2048 identity | ✅ Working |
 | Mouse (relative + absolute) and keyboard, own unreliable channel | ✅ Working |
 | **Microphone passthrough — the phone becomes the PC's mic** | ✅ Working |
@@ -76,10 +98,15 @@ encoder and audio pipeline wholesale — Echo added framing, not media.
 | Reconnect into a detached session — display and desktop still there | ✅ Working |
 | Survives backgrounding, screen lock and Activity teardown | ✅ Working |
 | LAN-direct path (skip the relay on the same subnet) | ✅ Working |
-| Gamepad over Echo (physical controllers → ViGEmBus), rumble back to the pad — Xbox + Android | ✅ Working |
+| Gamepad over Echo (physical controllers → ViGEmBus), **rumble back to the pad** — Xbox + Android | ✅ Shipped |
 | Keyframeless loss repair (RFI → long-term reference → IDR, client acks) | ✅ Working |
-| Xbox microphone (controller headset, reconnects with the pad) · Android HDR10 | ✅ Working |
-| Xbox stream quality presets (4K/1440p/1080p/720p × 60/120) + bitrate slider | ✅ Working |
+| **Xbox microphone — Opus, controller headset, auto-reconnects after a pad power cycle; mic volume slider in the Menu + View overlay** (0.1.4.0+) | ✅ Shipped |
+| Android HDR10 | ✅ Shipped |
+| Xbox stream quality presets (4K/1440p/1080p/720p × 60/120) + bitrate slider (4K120 → 84 Mbps) | ✅ Shipped |
+| **Wake-on-LAN** — wake a sleeping host from its offline card (Xbox + Android) | ✅ Shipped |
+| Console stays awake for the whole stream, even when input arrives only via VirtualHere | ✅ Shipped |
+| Duplicate input filtering — Xbox pad presses are no longer also sent as keyboard keys (0.1.5.0+) | ✅ Shipped |
+| Seamless Wi-Fi ↔ cellular handover mid-stream | ✅ Working |
 
 ### Audio, both directions
 
@@ -100,10 +127,11 @@ Discord and anything else that takes a microphone. Leave the game-audio side
 alone: Nova sends game audio through Steam Streaming Speakers (or NVIDIA
 Virtual Audio) on purpose, for the reason above.
 
-On the Xbox the headset plugs into the controller. The microphone level
-(0 = off, 50 = as captured, 100 = +6 dB) is on the Settings screen and on the
-in-stream overlay (hold Menu + View), and the microphone reconnects on its own
-if the controller is switched off and back on mid-stream.
+On the Xbox the headset plugs into the controller and the audio travels as
+Opus. The microphone level (0 = off, 50 = as captured, 100 = +6 dB) is on the
+Settings screen and, since 0.1.4.0, on the in-stream overlay (hold
+Menu + View). The microphone reconnects on its own if the controller is
+switched off and back on mid-stream.
 
 ### USB peripherals over the network — VirtualHere
 
@@ -114,6 +142,27 @@ the stream runs; the devices appear to Windows as if they were plugged in
 locally, independent of Echo's own input channel. Echo keeps the console
 awake for the whole stream, so a session driven entirely by VirtualHere
 devices with the Xbox pad left untouched does not dim.
+
+- [VirtualHere USB Server](https://www.virtualhere.com/usb_server_software): runs on the machine the devices plug into
+- [VirtualHere USB Client](https://www.virtualhere.com/usb_client_software): runs on the Nova host
+
+VirtualHere is third-party software with its own licence. Today it sits beside
+Nova and is not integrated. Native per-session integration is part of
+[Nova 2.0 Beta](#nova-20-beta--upcoming).
+
+### Waking the host
+
+Nova publishes its LAN adapter's real MAC address in both mDNS records
+(`_echo._tcp` and `_nvstream`) and in `/serverinfo`, and arms the NIC for magic
+packets at every start (`⏰ Wake-on-LAN:` in `nova-service.log`). Echo saves the
+MAC with the host card, so a sleeping PC shows as an **offline card**, and
+selecting it sends the magic packet. Moonlight's own Wake-on-LAN works too: it
+used to receive a placeholder MAC. Nova does not change your BIOS WoL setting
+or Fast Startup, but it reports both.
+
+When the PC boots, the virtual display stays off until someone signs in. A
+headless layout left over from an interrupted stream therefore cannot leave the
+physical monitor dark on the sign-in screen.
 
 ### A/V sync
 
@@ -359,8 +408,12 @@ bitrate_kbps         = 15000
 fps                  = 60
 codec                = "h264"  # "h264" | "hevc" | "av1"
 enable_hdr           = false   # force HDR10 even if VDD capability query is slow
-headless_for_all_apps = true   # route every app through the VDD (apps 2-5 are
-                               # always headless regardless of this setting)
+headless_for_all_apps = true   # route apps 2-4 through the VDD (app 5 is always
+                               # headless; app 1 always mirrors the physical monitor)
+detach_grace_secs    = 600     # how long a vanished client's display is held
+                               # (0 = indefinitely). End Stream ignores it.
+allow_level6_dpb     = false   # 16-frame DPB at ≤1440p — only if EVERY client
+                               # decodes HEVC level 6.0+
 
 [audio]
 endpoint_override = ""         # friendly-name substring or endpoint ID of the
@@ -380,6 +433,13 @@ upnp = true                    # ask the router to forward the WAN ports at star
                                # media UDP port — never Echo's LAN control port.
                                # Leases are renewed while Nova runs.
 
+[echo]
+enabled        = true          # Echo's mutual-TLS control port (LAN only)
+port           = 48011
+long_term_refs = false         # Echo only: LTR keyframeless repair (off — see config.rs)
+still_keyframe = true          # one keyframe when the picture goes still
+intra_refresh  = true          # rolling repair sweep on 4K Echo sessions
+
 [echo.signaling]
 url               = ""         # how THIS HOST reaches the relay. Loopback is right
                                # for a relay on the same machine.
@@ -394,6 +454,12 @@ advertise_url     = ""         # how a REMOTE CLIENT reaches the relay, when tha
 max_luminance_nits = 1000      # match your TV: HDR600 / HDR1000 / HDR2000
 max_cll_nits       = 1000
 max_fall_nits      = 400
+sdr_white_nits     = 280       # desktop brightness on an HDR client (80 + 4 × slider;
+                               # 0 = leave Windows' setting alone)
+
+[bugreport]
+repository = "Zero19-85/Nova"  # where the tray's "Report an Issue…" files
+output_dir = ""                # zip destination; empty = Desktop
 ```
 
 ---
@@ -408,14 +474,15 @@ cargo build --release
 # Copy pre-extracted VDD package to project root:
 Copy-Item -Recurse "C:\VDD.Control.25.7.23" ".\VirtualDisplayDriver"
 # Open nova.iss in Inno Setup Compiler and press Compile
-# Output: Output\NovaSetup-0.1.0.exe
+# Output: Output\Nova_Alpha_Setup.exe
 ```
 
 **What the installer does:**
-1. Copies `nova-server.exe`, `nova_shim.dll`, and `VirtualDisplayDriver\` to `{app}`
+1. Copies `nova-server.exe`, `nova_shim.dll`, `nova-relay.exe` + `install-relay.ps1`, and `VirtualDisplayDriver\` to `{app}`
 2. Runs `devcon.exe install MttVDD.inf Root\MttVDD` — installs the driver under the installer's elevated token
 3. Runs `nova-server.exe --install-service` — registers **NovaService** (LocalSystem, auto-start) and removes any legacy scheduled task
 4. Starts the service, which spawns the Worker into the current session
+5. Registers the Echo signalling relay (`NovaEchoRelay`) and fills `[echo.signaling]` in `nova.toml` only where it is blank
 
 Upgrades stop the running service/host first so binaries are never locked mid-copy. An optional (opt-in) task can disable the UAC secure desktop for setups that prefer prompts on the normal desktop; the uninstaller restores the Windows default.
 
@@ -453,7 +520,7 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 - **H.264 at 4K@120fps** exceeds H.264 decoder Level 5.2 on some clients (e.g. Xbox) — use HEVC or AV1 at high resolutions/refresh rates.
 - **AV1 is 8-bit SDR only** for now (Main8). HDR sessions negotiate HEVC Main10; AV1 Main10 is planned.
 - **mDNS auto-discovery** may not work across WiFi APs with multicast isolation — add the host IP manually in Moonlight, or the host's address by hand in Echo.
-- **Swapping networks mid-session (Wi-Fi ↔ 5G) can leave a black screen** until the stream is stopped and started again. The session survives the change and reconnects, but the picture does not always come back with it. Under investigation; stop and reconnect is the workaround.
+- **Swapping networks (Wi-Fi ↔ 5G) while a session is *detached* can leave a black screen** until the stream is stopped and started again. A live stream hands over cleanly. The bug only hits a client that is away when the network changes: the session reconnects, but the picture does not always come back. Stop and reconnect is the workaround.
 - **A phone must see the host on Wi-Fi once before it can stream over cellular.** The public endpoint travels in the mDNS record, and mDNS is local-only — so there is no way for a phone that has never been on the network to learn where to dial. Pair at home, then it works from anywhere.
 - **Zero-config WAN needs UPnP enabled on the router**, and cannot work at all behind carrier-grade NAT. Nova detects both and says which; the fallback is a forwarded port plus `advertise_url`.
 - **Cursor on the secure desktop** is blended manually on the DDA path (all shape types, SDR + HDR); minor visual differences vs. DWM compositing are possible during UAC/lock-screen interludes.
@@ -480,7 +547,9 @@ VirtualDisplayDriver\← VDD package (bundled by installer)
 | 15 | Secure-desktop capture (WGC↔DDA), SYSTEM launcher service, audio single-owner, AV1 | ✅ Complete |
 | **16** | **Master/Worker split, lock-screen streaming + remote PIN entry (SYSTEM input helper), strict frame pacing, universal VDD app routing** | ✅ **Alpha 2.0** |
 | 17 | Sign-out stream recovery, detached sessions with hot reconnect, per-session bitrate budget, physical display-mode baseline | ✅ Complete |
-| 18 | AV1 Main10/HDR, attestation-signed audio driver | 🔜 Planned |
+| 17.x | Stream integrity (filler off, repair ladder, keyframe-storm gate), 4K120 HDR10 at ~84 Mbps, controller rumble, duplicate input filtering, Wake-on-LAN, boot monitor-wake fix, non-blocking logger, scheduling priority | ✅ Shipped |
+| **2.0 Beta** | **Multi-seat concurrent streaming, per-session display/audio/input isolation, native VirtualHere integration** — see [below](#nova-20-beta--upcoming) | 🔜 Next |
+| Later | AV1 Main10/HDR, attestation-signed audio driver | 🔜 Planned |
 
 Echo's own track, numbered separately because it is a parallel product:
 
@@ -490,6 +559,41 @@ Echo's own track, numbered separately because it is a parallel product:
 | E6 | Android client — JNI bridge, MediaCodec decode, PIN pairing | ✅ Complete |
 | E7 | Mouse + keyboard input, own unreliable channel; microphone passthrough | ✅ Complete |
 | E8–E9 | Ghost-sink isolation, downstream game audio, A/V sync engine | ✅ Complete |
-| **E10** | **Zero-config LAN discovery (`_echo._tcp`), detached-session reconnect, decoder lifecycle across backgrounding** | ✅ **Complete** |
-| E11 | LAN-direct path selection — host rendezvous built, client selector next | 🚧 Half built |
-| E12 | Gamepad over Echo; software Opus PLC on the client | 🔜 Planned |
+| E10 | Zero-config LAN discovery (`_echo._tcp`), detached-session reconnect, decoder lifecycle across backgrounding | ✅ Complete |
+| E11 | LAN-direct path selection (staged LAN → relay → direct WAN cascade), UPnP zero-config WAN, Wi-Fi ↔ cellular handover | ✅ Complete |
+| E12 | Gamepad over Echo, controller rumble (Xbox + Android), keyframeless loss repair with client acks | ✅ Complete |
+| **E13** | **Xbox client: 4K120 HEVC / HDR10, game audio, Opus microphone with auto-reconnect + overlay slider, quality presets, Wake-on-LAN, duplicate input filtering — published to the Microsoft Store (`9NBGGQF3D377`)** | ✅ **Shipped** |
+| E14 | Software Opus PLC on the clients | 🔜 Planned |
+
+---
+
+## Nova 2.0 Beta — Upcoming
+
+Today one host runs one stream: a single capture/encode pipeline, a single
+virtual display, a single Worker in the console session. Nova 2.0 removes that
+limit. Several Echo clients will be able to stream **different Windows user
+profiles from the same PC at the same time**, while the person at the physical
+keyboard keeps working undisturbed.
+
+**Multi-seat concurrent streaming.** Each Echo client signs into its own
+independent Windows user session, kept in memory beside the console session,
+and streams that isolated profile. The local physical display and the active
+desktop are never taken over, re-arranged or locked. Architecturally this is
+**N capture pipelines** (one Worker per seat, each bound to its own session)
+and not a retargeting of the current one. The Master already owns every socket
+and session record, and the Echo RPC already reports `DisplaySeat`s with
+`multi_seat: false` as the hook for this.
+
+**Per-session display, audio and input isolation.** Each seat gets its own
+virtual display, its own audio endpoint (game audio out and microphone in), and
+its own controller and HID input path. A seat's input lands only in its own
+session, its audio is captured only from its own endpoint, and its display
+lives only on its own desktop. No routing decision is shared between seats, and
+nothing a seat does reaches the console session.
+
+**Native VirtualHere USB-over-IP integration.** USB devices get attached and
+routed per session, so a remote client, including an Xbox, gets isolated,
+low-latency peripheral passthrough: a wheel, a flight stick or a wireless
+dongle appears only in that client's session, with no input bleeding into
+another seat or onto the local desktop. Today VirtualHere runs alongside Nova
+as a separate tool ([see above](#usb-peripherals-over-the-network--virtualhere)).
