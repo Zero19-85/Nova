@@ -442,6 +442,9 @@ upnp = true                    # ask the router to forward the WAN ports at star
                                # Opens exactly two — the relay's TCP port and the
                                # media UDP port — never Echo's LAN control port.
                                # Leases are renewed while Nova runs.
+wake_on_lan = true             # turn on Wake-on-LAN on the LAN adapter at startup.
+                               # false leaves the adapter as it is; the MAC is
+                               # still published for clients that wake it.
 
 [echo]
 enabled        = true          # Echo's mutual-TLS control port (LAN only)
@@ -493,6 +496,8 @@ Copy-Item -Recurse "C:\VDD.Control.25.7.23" ".\VirtualDisplayDriver"
 3. Runs `nova-server.exe --install-service` — registers **NovaService** (LocalSystem, auto-start) and removes any legacy scheduled task
 4. Starts the service, which spawns the Worker into the current session
 5. Registers the Echo signalling relay (`NovaEchoRelay`) and fills `[echo.signaling]` in `nova.toml` only where it is blank
+
+**Network changes are disclosed and optional.** The installer's Tasks page lists the two system changes Nova makes on its own, both ticked by default: UPnP port forwarding on the router, and Wake-on-LAN on the PC's network adapter. Unticking either writes `upnp = false` or `wake_on_lan = false` to `nova.toml` (via `nova-server.exe --configure-network`) before the service first starts, so Nova never makes that change.
 
 Upgrades stop the running service/host first so binaries are never locked mid-copy. An optional (opt-in) task can disable the UAC secure desktop for setups that prefer prompts on the normal desktop; the uninstaller restores the Windows default.
 

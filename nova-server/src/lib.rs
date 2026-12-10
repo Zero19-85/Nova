@@ -65,6 +65,14 @@ pub fn install_vdd_driver() -> std::result::Result<bool, String> {
     virtual_display::VirtualDisplay::install_driver(&inf)
 }
 
+/// `nova-server.exe --configure-network`: record the installer's opt-in
+/// choices for UPnP port forwarding and Wake-on-LAN arming in `nova.toml`,
+/// creating it from the template first if needed. Run before the service
+/// starts, so neither setting is changed even once against the choice.
+pub fn configure_network(upnp: bool, wake_on_lan: bool) -> std::result::Result<std::path::PathBuf, String> {
+    config::NovaConfig::set_network_choices(upnp, wake_on_lan)
+}
+
 /// `nova-server.exe --uninstall-vdd`: remove every `Root\MttVDD` device.
 /// Returns how many were removed.
 pub fn uninstall_vdd_driver() -> std::result::Result<u32, String> {
@@ -564,6 +572,7 @@ pub async fn start_master_network() -> MasterHandles {
         let mdns = mdns.clone();
         let server_mac = server_mac.to_string();
         let server_id = server_id.to_string();
+        let arm_wake = cfg.network.wake_on_lan;
         tokio::spawn(async move {
             let Some(ip) = wait_for_local_ip().await else {
                 println!(
@@ -574,14 +583,22 @@ pub async fn start_master_network() -> MasterHandles {
             };
             // The real MAC, from the adapter carrying this address (wol.rs),
             // and the NIC armed to wake on it. Only the Master arms: it is
-            // the process every boot starts, and it runs as SYSTEM.
+            // the process every boot starts, and it runs as SYSTEM. Arming
+            // changes the adapter's settings, so it is skipped when the
+            // operator opted out ([network] wake_on_lan = false, an installer
+            // checkbox); the MAC is still published, since a manually armed
+            // adapter wakes just the same.
             let server_mac = match wol::resolve_for_ip(&ip) {
                 Some(adapter) => {
                     let mac = adapter.mac.clone();
-                    std::thread::Builder::new()
-                        .name("nova-wol-arm".into())
-                        .spawn(move || wol::ensure_wake_armed(&adapter))
-                        .ok();
+                    if arm_wake {
+                        std::thread::Builder::new()
+                            .name("nova-wol-arm".into())
+                            .spawn(move || wol::ensure_wake_armed(&adapter))
+                            .ok();
+                    } else {
+                        println!("⏰ Wake-on-LAN: [network] wake_on_lan = false — leaving {} as configured", adapter.alias);
+                    }
                     mac
                 }
                 None => {

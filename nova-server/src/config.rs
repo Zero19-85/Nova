@@ -177,6 +177,14 @@ pub struct NetworkConfig {
     /// through a VPN. Nothing else changes: LAN sessions are unaffected, and a
     /// relay that is reachable by other means still works.
     pub upnp: bool,
+
+    /// Turn on Wake-on-LAN on the adapter that carries Nova's LAN address
+    /// (`wol.rs`: `WakeOnMagicPacket` and `powercfg /deviceenablewake`).
+    ///
+    /// On by default, and an installer checkbox, because it changes the
+    /// adapter's settings. Off leaves the adapter exactly as it is: Nova still
+    /// publishes the MAC, so clients can still wake a PC armed by hand.
+    pub wake_on_lan: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -382,7 +390,7 @@ impl Default for AudioConfig {
 
 impl Default for NetworkConfig {
     fn default() -> Self {
-        Self { fec_percentage: 10, audio_reserve_kbps: 512, upnp: true }
+        Self { fec_percentage: 10, audio_reserve_kbps: 512, upnp: true, wake_on_lan: true }
     }
 }
 
@@ -452,6 +460,9 @@ upnp = true             # Ask the router to forward Nova's WAN ports, so Echo
                         # 48011 is never opened — it is LAN-only by design.
                         # Leases are finite and renewed, so a crashed Nova
                         # stops renewing and the holes close by themselves.
+wake_on_lan = true      # Turn on Wake-on-LAN on this PC's network adapter so
+                        # Echo and Moonlight can wake it. false leaves the
+                        # adapter as it is (arm it yourself if you want wake).
 
 [echo]
 # Echo side-channel — the control/telemetry RPC for Nova's native client.
@@ -550,12 +561,86 @@ impl NovaConfig {
         }
     }
 
+    /// Record the installer's network choices (`--configure-network`):
+    /// `[network] upnp` and `[network] wake_on_lan`, creating `nova.toml` from
+    /// the template first if it does not exist yet.
+    ///
+    /// Edits the two lines in place, keeping every comment and every other
+    /// setting the operator has changed. A key an older `nova.toml` lacks is
+    /// added under `[network]`. The result is parsed and checked before it is
+    /// written, so a failure leaves the existing file untouched.
+    pub fn set_network_choices(upnp: bool, wake_on_lan: bool) -> Result<PathBuf, String> {
+        let path = Self::config_path();
+        let text = if path.exists() {
+            std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?
+        } else {
+            DEFAULT_TOML.to_string()
+        };
+        let text = set_bool_in_section(&text, "network", "upnp", upnp);
+        let text = set_bool_in_section(&text, "network", "wake_on_lan", wake_on_lan);
+
+        let check: NovaConfig = toml::from_str(&text)
+            .map_err(|e| format!("{} would not parse after the edit: {e}", path.display()))?;
+        if check.network.upnp != upnp || check.network.wake_on_lan != wake_on_lan {
+            return Err(format!("{}: the edit did not take effect (duplicate keys?)", path.display()));
+        }
+        std::fs::write(&path, text).map_err(|e| format!("writing {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
     fn config_path() -> PathBuf {
         std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join(CONFIG_FILENAME)))
             .unwrap_or_else(|| PathBuf::from(CONFIG_FILENAME))
     }
+}
+
+/// Set `key = value` inside `[section]` of a TOML document, preserving the
+/// rest of the line (alignment and trailing comment) and the file's line
+/// endings. A missing key is inserted directly under the section header; a
+/// missing section is appended.
+fn set_bool_in_section(text: &str, section: &str, key: &str, value: bool) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let value = if value { "true" } else { "false" };
+    let header = format!("[{section}]");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+
+    let Some(start) = lines.iter().position(|l| l.trim() == header) else {
+        let mut out = text.to_string();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(&format!("{eol}{header}{eol}{key} = {value}{eol}"));
+        return out;
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(|l| l.trim_start().starts_with('['))
+        .map_or(lines.len(), |i| start + 1 + i);
+
+    let is_key = |l: &str| {
+        let t = l.trim_start();
+        t.strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    match (start + 1..end).find(|&i| is_key(&lines[i])) {
+        Some(i) => {
+            let line = &lines[i];
+            let eq = line.find('=').expect("is_key found '='");
+            let rest = &line[eq + 1..];
+            let ws = rest.len() - rest.trim_start().len();
+            let token = &rest[ws..];
+            let token_len = token.find(|c: char| c.is_whitespace() || c == '#').unwrap_or(token.len());
+            lines[i] = format!("{}{}{}{}", &line[..eq + 1], &rest[..ws], value, &token[token_len..]);
+        }
+        None => lines.insert(start + 1, format!("{key} = {value}")),
+    }
+
+    let mut out = lines.join(eol);
+    if text.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -617,5 +702,44 @@ mod tests {
         );
         assert_eq!(from_template.network.fec_percentage, built_in.network.fec_percentage);
         assert_eq!(from_template.stream.fps, built_in.stream.fps);
+    }
+
+    #[test]
+    fn network_choice_replaces_the_value_and_keeps_the_comment() {
+        let text = "[network]\nupnp = true             # forward ports\nfec_percentage = 10\n";
+        let out = set_bool_in_section(text, "network", "upnp", false);
+        assert_eq!(out, "[network]\nupnp = false             # forward ports\nfec_percentage = 10\n");
+    }
+
+    #[test]
+    fn network_choice_inserts_a_missing_key_and_section() {
+        let older = "[stream]\nfps = 60\n\n[network]\nfec_percentage = 10\n\n[hdr]\nmax_cll_nits = 1000\n";
+        let out = set_bool_in_section(older, "network", "wake_on_lan", false);
+        let cfg: NovaConfig = toml::from_str(&out).unwrap();
+        assert!(!cfg.network.wake_on_lan);
+        assert_eq!(cfg.network.fec_percentage, 10);
+        assert_eq!(cfg.hdr.max_cll_nits, 1000);
+
+        let out = set_bool_in_section("[stream]\nfps = 60\n", "network", "upnp", false);
+        let cfg: NovaConfig = toml::from_str(&out).unwrap();
+        assert!(!cfg.network.upnp && cfg.stream.fps == 60);
+    }
+
+    #[test]
+    fn network_choice_on_the_template_touches_only_its_key() {
+        let out = set_bool_in_section(DEFAULT_TOML, "network", "upnp", false);
+        let out = set_bool_in_section(&out, "network", "wake_on_lan", false);
+        let cfg: NovaConfig = toml::from_str(&out).unwrap();
+        assert!(!cfg.network.upnp && !cfg.network.wake_on_lan);
+        assert_eq!(out.lines().count(), DEFAULT_TOML.lines().count());
+        let changed = DEFAULT_TOML.lines().zip(out.lines()).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 2);
+    }
+
+    #[test]
+    fn network_choice_keeps_crlf_line_endings() {
+        let text = "[network]\r\nupnp = true\r\n";
+        let out = set_bool_in_section(text, "network", "wake_on_lan", true);
+        assert_eq!(out, "[network]\r\nwake_on_lan = true\r\nupnp = true\r\n");
     }
 }

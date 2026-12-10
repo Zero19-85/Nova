@@ -7,6 +7,11 @@
 #define MyAppPublisher "Zero"
 #define MyAppURL "Origin1985.com"
 #define MyAppExeName "nova-server.exe"
+; Numeric version stamped into the setup exe's version resource. Keep equal to
+; [workspace.package] version in Cargo.toml, which nova-server.exe,
+; nova_shim.dll and nova-relay.exe carry (SignPath: one product version per
+; build, product name "Nova" on every signed file).
+#define MyAppFileVersion "0.1.0"
 
 [Setup]
 AppId={{73D98A91-6B50-4367-9514-D155DB9DF4D6}
@@ -25,12 +30,29 @@ DisableProgramGroupPage=yes
 OutputBaseFilename=Nova_Alpha_Setup
 SolidCompression=yes
 WizardStyle=modern dynamic
+VersionInfoProductName=Nova
+VersionInfoVersion={#MyAppFileVersion}
+VersionInfoProductVersion={#MyAppFileVersion}
+VersionInfoTextVersion={#MyAppFileVersion}
+VersionInfoProductTextVersion={#MyAppFileVersion}
+VersionInfoDescription=Nova Setup
+VersionInfoCompany=Bobby "Zero" Spicer
+VersionInfoCopyright=Copyright (c) 2026 Bobby "Zero" Spicer. Licensed under MIT OR Apache-2.0.
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+; System changes Nova makes on its own, disclosed here and ticked by default.
+; Unticking one records it as off in nova.toml ([network] upnp / wake_on_lan)
+; BEFORE the service first starts, so Nova never makes that change.
+Name: "upnp"; \
+    Description: "Ask my router to forward two ports (UPnP), so Echo can reach this PC when I am away from home"; \
+    GroupDescription: "Network changes Nova makes. Untick either to set it up yourself (you can change these later in nova.toml):"
+Name: "wakeonlan"; \
+    Description: "Turn on Wake-on-LAN on this PC's network adapter, so Echo and Moonlight can wake it from sleep"; \
+    GroupDescription: "Network changes Nova makes. Untick either to set it up yourself (you can change these later in nova.toml):"
 
 [Files]
 ; Main binaries (relative to .iss location)
@@ -88,8 +110,10 @@ Filename: "{app}\{#MyAppExeName}"; \
     Parameters: "--install-service"; \
     Flags: runhidden waituntilterminated
 
-; 3. Start the service
+; 3. Start the service. RecordNetworkChoices first writes the UPnP and
+;    Wake-on-LAN checkboxes into nova.toml, so the service starts with them.
 Filename: "{sys}\sc.exe"; Parameters: "start NovaService"; \
+    BeforeInstall: RecordNetworkChoices; \
     Flags: runhidden waituntilterminated
 
 ; 4. Register + start the Echo relay, then point nova.toml at it (fills in
@@ -108,7 +132,7 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
 
 ; 1. Stop and remove the Nova service first
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall-service"; \
-    Flags: runhidden waituntilterminated
+    Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
 
 ; 2. Remove the Virtual Display Driver's device from Windows
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall-vdd"; \
@@ -116,12 +140,38 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall-vdd"; \
 
 ; 3. Belt-and-suspenders: also remove old scheduled task
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall"; \
-    Flags: runhidden waituntilterminated
+    Flags: runhidden waituntilterminated; RunOnceId: "RemoveTask"
 
 ; 4. Force kill anything still running
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; \
-    Flags: runhidden waituntilterminated
+    Flags: runhidden waituntilterminated; RunOnceId: "KillNova"
 [Code]
+function OnOff(Selected: Boolean): String;
+begin
+  if Selected then
+    Result := 'on'
+  else
+    Result := 'off';
+end;
+
+// The two network checkboxes on the Tasks page -> nova.toml, via
+// `nova-server.exe --configure-network`. Runs before the service starts, so
+// an unticked change is never made even once. A failure is reported rather
+// than ignored, because Nova would otherwise fall back to both being on.
+procedure RecordNetworkChoices;
+var
+  ResultCode: Integer;
+  Args: String;
+begin
+  Args := '--configure-network --upnp=' + OnOff(WizardIsTaskSelected('upnp')) +
+          ' --wake-on-lan=' + OnOff(WizardIsTaskSelected('wakeonlan'));
+  if not Exec(ExpandConstant('{app}\{#MyAppExeName}'), Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
+     or (ResultCode <> 0) then
+    SuppressibleMsgBox('Nova could not save your UPnP and Wake-on-LAN choices (error ' + IntToStr(ResultCode) + ').' + #13#10#13#10 +
+      'Open nova.toml in ' + ExpandConstant('{app}') + ' and set "upnp" and "wake_on_lan" under [network] to true or false, then restart the NovaService service.',
+      mbError, MB_OK, IDOK);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
