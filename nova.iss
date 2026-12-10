@@ -3,7 +3,7 @@
 ; Place this file in the root of your project (next to Cargo.toml)
 
 #define MyAppName "Nova Server"
-#define MyAppVersion "0.2.0 Alpha"
+#define MyAppVersion "0.1.0 Beta"
 #define MyAppPublisher "Zero"
 #define MyAppURL "Origin1985.com"
 #define MyAppExeName "nova-server.exe"
