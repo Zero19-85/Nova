@@ -1,5 +1,11 @@
 # ECHO LAN-DIRECT: Architectural Blueprint
 
+> **Status 2026-12-10: BUILT AND LIVE.** The host half landed 2026-08-19
+> (`8837dfa`) and the client's staged selector landed 2026-08-20. `open_path`
+> is now a LAN → relay + STUN punch → direct-WAN cascade, and the transport is
+> classified from the latched peer. The "Current state" line below describes
+> the problem as it was before this work, not the tree today.
+
 ## The Goal
 Eliminate the WAN relay dependency when the host and client are on the same local subnet. 
 Current state: `session::open_path` unconditionally requires a WAN relay offer to latch the media socket, even if the devices are 6 feet apart.

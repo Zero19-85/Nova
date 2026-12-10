@@ -85,6 +85,7 @@ namespace winrt::EchoXbox::implementation
         //          all — see the notes on OnChromeKeyDown and on
         //          InputBridge::SetSinks.
         void HookGestures();                  // UI thread, once
+        bool PadOwnedByStream();              // UI thread: stream live, no panel open
         void OnChromeKeyDown(IInspectable const&, Windows::UI::Xaml::Input::KeyRoutedEventArgs const&);
         void OnChromeKeyUp(IInspectable const&, Windows::UI::Xaml::Input::KeyRoutedEventArgs const&);
         // The A button, from InputBridge's 250 Hz poll. Called on the PAD
@@ -249,6 +250,11 @@ namespace winrt::EchoXbox::implementation
         uint32_t m_backBufferHeight = 0;
         std::unique_ptr<echo::EchoSession>   m_session;
         std::unique_ptr<echo::HostDiscovery> m_discovery;
+        // Whether the mDNS watcher has reported anything yet. Saved hosts are
+        // drawn as OFFLINE cards the moment discovery starts, before the
+        // network has said a word, so "no host awake" is only claimed once it
+        // has (UI thread).
+        bool m_discoveryAnswered = false;
         std::unique_ptr<echo::InputBridge>   m_input;
 
         std::vector<echo::DiscoveredHost> m_hosts;   // parallel to HostList items
