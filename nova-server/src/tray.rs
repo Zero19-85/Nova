@@ -42,7 +42,7 @@ use tray_icon::{
     Icon, TrayIconBuilder, TrayIconEvent,
 };
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
     DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetDIBits, GetDeviceCaps,
@@ -60,7 +60,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONWARNING, MB_YESNO, MSG, PM_REMOVE, SPI_GETWORKAREA, SW_SHOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
     WM_PAINT, WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_POPUP, WS_SYSMENU,
+    EnumThreadWindows, FindWindowW, GetClassNameW,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW};
 
 /// Commands the rest of the process can send to the tray thread.
 pub enum TrayCmd {
@@ -152,8 +155,35 @@ fn tray_main(
     // loop respawn): retry quietly until the user logs in and the taskbar
     // appears, then the icon shows up as normal. The menu/icon values are
     // consumed by the builder, so they are rebuilt on every attempt.
+    //
+    // ⚠️ A FAILED build is not side-effect free. tray-icon 0.14 creates its
+    // hidden `tray_icon_app` window, and when NIM_ADD fails it returns Err
+    // WITHOUT destroying that window. The window lives on this thread, and its
+    // proc answers Explorer's `TaskbarCreated` broadcast by re-registering its
+    // icon. So every failed retry used to become one extra, fully live Nova
+    // icon the moment the taskbar came up (2026-12-08: 9 failed retries → 9
+    // `Error removing system tray icon` lines → 10 icons). Hence: wait for the
+    // taskbar window before trying at all, and reap the orphan after any
+    // failure (`reap_orphaned_tray_windows`).
     let mut logged_wait = false;
+    let mut attempts: u32 = 0;
     let (tray, ids, end_item, record_item) = loop {
+        // Cheap and side-effect free, unlike a build attempt. The taskbar
+        // window existing does not guarantee the notification area is ready
+        // (NIM_ADD can still fail), but it removes the whole pre-login stretch.
+        if !shell_tray_exists() {
+            if !logged_wait {
+                println!(
+                    "ℹ️  Tray icon deferred — no taskbar yet (pre-login?). \
+                     Waiting for the shell."
+                );
+                logged_wait = true;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+        attempts += 1;
+
         // Order puts the session actions first (what a user reaches for mid-
         // stream) and the destructive ones behind separators.
         let stats_item = MenuItem::new("Server Stats…", true, None);
@@ -210,15 +240,16 @@ fn tray_main(
         {
             Ok(tray) => break (tray, ids, end_item, record_item),
             Err(e) => {
-                if !logged_wait {
+                let reaped = reap_orphaned_tray_windows(attempts);
+                if !logged_wait || attempts == 1 {
                     println!(
-                        "ℹ️  Tray icon unavailable ({e}) — no shell yet \
-                         (pre-login?). Retrying every 10 s until the taskbar \
-                         exists."
+                        "ℹ️  Tray icon unavailable ({e}) — the taskbar is not ready \
+                         yet; reaped {reaped} orphaned tray window(s), retrying \
+                         every 5 s."
                     );
                     logged_wait = true;
                 }
-                std::thread::sleep(std::time::Duration::from_secs(10));
+                std::thread::sleep(Duration::from_secs(5));
             }
         }
     };
@@ -488,6 +519,63 @@ fn tray_main(
 
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
+}
+
+// ── Orphaned tray windows (see the warning in `tray_main`) ────────────────
+
+/// Window class tray-icon 0.14 registers for its hidden per-icon window.
+const TRAY_ICON_CLASS: &str = "tray_icon_app";
+
+/// Whether Explorer's taskbar window exists in this session yet.
+fn shell_tray_exists() -> bool {
+    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+        .map(|h| !h.is_invalid())
+        .unwrap_or(false)
+}
+
+/// Destroy every `tray_icon_app` window on THIS thread, first asking Explorer
+/// to drop any icon registered against it. Returns how many were reaped.
+///
+/// Call only while no build has succeeded: until then every such window here
+/// is an orphan left by a failed `TrayIconBuilder::build`. `NIM_DELETE` goes
+/// out for every uID up to `max_id` because tray-icon's ids are a private
+/// process-wide counter starting at 1 (one per build attempt) — and NIM_ADD
+/// can report failure on a timeout while Explorer still added the icon, which
+/// would otherwise linger as a ghost until hovered. Deleting a uID that was
+/// never registered is a harmless FALSE. `DestroyWindow` is clean: the
+/// crate's WM_DESTROY handler frees the window's user data.
+fn reap_orphaned_tray_windows(max_id: u32) -> usize {
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let found = &mut *(lparam.0 as *mut Vec<HWND>);
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut buf);
+        if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == TRAY_ICON_CLASS {
+            found.push(hwnd);
+        }
+        BOOL(1)
+    }
+
+    let mut found: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(collect),
+            LPARAM(&mut found as *mut Vec<HWND> as isize),
+        );
+        for &hwnd in &found {
+            for id in 1..=max_id.max(1) {
+                let nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: id,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    found.len()
 }
 
 /// Text for the two-stage session item, from the live state.
@@ -1234,5 +1322,29 @@ mod tests {
         let v = wide_z("Nova");
         assert_eq!(v.last(), Some(&0));
         assert_eq!(v.len(), 5);
+    }
+
+    /// Live: a leaked `tray_icon_app` window (what a failed build leaves) is
+    /// found and destroyed, and its icon removed. Puts a real icon on the
+    /// taskbar for a moment, so it is not part of the normal run:
+    /// `cargo test -p nova-server --lib reap_orphaned_tray_window_live -- --ignored`
+    #[test]
+    #[ignore]
+    fn reap_orphaned_tray_window_live() {
+        std::thread::spawn(|| {
+            assert!(shell_tray_exists(), "needs a signed-in desktop with a taskbar");
+            let (icon, _) = build_icons();
+            let tray = TrayIconBuilder::new()
+                .with_tooltip("Nova reap test")
+                .with_icon(icon)
+                .build()
+                .expect("build");
+            // Leak it exactly as a failed build does: window alive, no owner.
+            std::mem::forget(tray);
+            assert_eq!(reap_orphaned_tray_windows(4), 1);
+            assert_eq!(reap_orphaned_tray_windows(4), 0, "window survived the reap");
+        })
+        .join()
+        .unwrap();
     }
 }
