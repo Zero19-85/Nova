@@ -77,8 +77,25 @@ jobs:
           }
           "version=$server" >> $env:GITHUB_OUTPUT
 
+      # nova_shim.dll imports nvEncodeAPI64.dll, which only an NVIDIA display
+      # driver installs; this runner has none, so nothing linking the shim
+      # would load. A stub (.github/ci/nvenc_stub.c) answering "no encode
+      # device" stands in for the tests. It lives outside dist/, is on PATH for
+      # the test step only, and is never packaged.
+      - name: Build the test-only NVENC stand-in
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dir = Join-Path $env:RUNNER_TEMP 'nvenc-stub'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /LD /O2 .github\ci\nvenc_stub.c /Fe:`"$dir\nvEncodeAPI64.dll`" /Fo:`"$dir\\`""
+          if ($LASTEXITCODE) { throw "Building the NVENC stand-in failed" }
+          "NVENC_STUB_DIR=$dir" >> $env:GITHUB_ENV
+
       - name: Test the workspace
-        run: cargo test --workspace --locked
+        run: |
+          $env:PATH = "$env:NVENC_STUB_DIR;$env:PATH"
+          cargo test --workspace --locked
 
       - name: Build release binaries
         run: cargo build --release --locked -p nova-server -p nova-relay
